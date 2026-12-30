@@ -1,0 +1,12 @@
+/// Virtuoso wire-protocol client (`namespace virtuoso`). Pure Blood, no FFI of
+/// its own; TLS comes from whichever `tls.Tls` layer the application provides.
+/// Draft. MIT licensed, copyright OpenLink Software.
+Package {
+    name: "virtuoso"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Clock, .Env, .Net, .Random]
+    deps: [
+        Dep { name: "tls", caps: [.Fs], source: .Blood },
+        Dep { name: "tls.io", caps: [.Fs, .Net], source: .Blood },
+    ]
+}

@@ -1,0 +1,615 @@
+/// A connection, its statements and its transaction.
+namespace virtuoso;
+
+/// Rows the server sends before it waits for `FTCH`.
+const PREFETCH: u64 = 100u64
+
+pub const MAX_PARAMS: u64 = 1_000u64
+
+/// Whether the statement starts with `CREATE`, `ALTER` or `DROP`, past blanks
+/// and comments.
+priv fn changes_schema(query: str) -> bool {
+    let b: [u8] = query
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    loop {
+        if i < n && b[i] <= 32u8 {
+            i += 1u64
+        } else if i + 1u64 < n && b[i] == '-' && b[i + 1u64] == '-' {
+            while i < n && b[i] != '\n' { i += 1u64 }
+        } else if i + 1u64 < n && b[i] == '/' && b[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(b[i] == '*' && b[i + 1u64] == '/') { i += 1u64 }
+            i += 2u64
+        } else {
+            break
+        }
+    }
+    let end: u64 = i
+    while end < n && std.text.is_ascii_alpha(b[end]) { end += 1u64 }
+    if i >= n { return false }
+    let word: str = "".concat(query[i..end])
+    std.text.eq_ignore_ascii_case(word, "CREATE") || std.text.eq_ignore_ascii_case(word, "ALTER") || std.text.eq_ignore_ascii_case(word, "DROP")
+}
+
+/// Virtuoso commits the open transaction when the schema changes, so a later
+/// rollback would undo less than the caller thinks.
+priv fn check_schema_change(manual: bool, query: str) fails { Error } {
+    if manual && changes_schema(query) {
+        fail Error.Usage("a schema change would commit the open transaction".concat(""))
+    }
+}
+
+/// Counts every `?` byte, also those in strings.
+priv fn check_params(query: str, params: u64) fails { Error } {
+    let bytes: [u8] = query
+    let marks: u64 = 0u64
+    for i in 0u64..bytes.len() { if bytes[i] == '?' { marks += 1u64 } }
+    if marks > MAX_PARAMS || params > MAX_PARAMS {
+        fail Error.Usage("too many parameters in one statement".concat(""))
+    }
+}
+
+const QA_ROW: i64 = 1
+const QA_ERROR: i64 = 3
+const QA_COMPILED: i64 = 4
+const QA_ROWS_AFFECTED: i64 = 7
+const QA_LOGIN: i64 = 9
+const QA_ROW_LAST: i64 = 13
+
+/// How the connection is protected. There is no default: plain text has to be
+/// asked for.
+@derive(Eq, Show)
+pub enum Security {
+    /// Nothing is encrypted or authenticated. For `localhost` or a tunnel.
+    Plain,
+    /// TLS 1.3 to the server's SSL port. The certificate must chain to a
+    /// certificate in `ca_pem` and name `server_name`, or `host` when that is
+    /// empty. Verification cannot be turned off.
+    Tls { ca_pem: str, server_name: str },
+}
+
+pub struct Config {
+    /// An IP address, or "localhost". Host names are not resolved yet.
+    pub host: str,
+    pub port: u16 = 1111u16,
+    pub user: str,
+    pub password: str,
+    pub security: Security,
+    /// The longest to wait for the server at any one point. 0 waits forever.
+    pub timeout_ms: u64 = 30000u64,
+    pub text_mode: TextMode = TextMode.Unicode,
+    /// A server may ask for the password as it is. Without TLS that shows it
+    /// to the network, so over `Plain` it is refused unless allowed here.
+    pub allow_cleartext_password: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct Column {
+    pub name: str,
+    pub type_tag: i64,
+    pub precision: i64,
+    pub scale: i64,
+}
+
+@derive(Eq, Show)
+pub struct ResultSet {
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<Value>>,
+    /// Set by `INSERT`, `UPDATE` and `DELETE`.
+    pub affected: Option<i64>,
+    /// True when `max_rows` cut the result short.
+    pub truncated: bool,
+}
+
+/// A prepared statement. It belongs to the connection that made it; give it back
+/// with `drop_statement`.
+pub struct Statement { priv id: str, priv columns: Vec<Column> }
+
+/// The socket, bare or under TLS. `Gone` only while a call holds it.
+priv linear enum Link {
+    Bare(std.os.Fd),
+    Secure(tls.io.Stream),
+    Gone,
+}
+
+pub linear struct Conn {
+    priv link: Link,
+    priv poll: std.sys.Poller,
+    priv inbuf: std.bytes.Bytes,
+    priv next: i64,
+    priv dead: bool,
+    priv manual: bool,
+    priv failed: bool,
+    priv isolation: i64,
+    priv text_mode: TextMode,
+    priv timeout_ms: u64,
+    priv version: str,
+}
+
+pub fn Conn.server_version(c: Conn) -> str { c.version.clone() }
+pub fn Conn.is_alive(c: Conn) -> bool { !c.dead }
+pub fn Conn.in_transaction(c: Conn) -> bool { c.manual }
+
+// ---- reading and writing ----
+
+priv fn broken(mut c: Conn, why: Error) -> () fails { Error } {
+    c.dead = true
+    fail why.clone()
+}
+
+priv fn wait_limit(timeout_ms: u64) -> Option<u64> {
+    if timeout_ms == 0u64 { Option<u64>.None } else { Option<u64>.Some { value: timeout_ms * 1_000_000u64 } }
+}
+
+/// Wait until the socket is ready for `want`.
+priv fn ready(mut poll: std.sys.Poller, fd: std.os.BorrowedFd, want: std.sys.Interest, timeout_ms: u64) needs { std.sys.Poll } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.new<std.sys.PollEvent>()
+    let got: Result<u64, str> = try {
+        std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: 1u64 }, want)?
+        .Ok(std.sys.Poll.wait(mut poll, mut events, wait_limit(timeout_ms))?)
+    } catch { e => .Err(std.text.show(e)) }
+    match got {
+        .Err(text) => fail Error.Io(text.clone()),
+        .Ok(n) => if n == 0u64 { fail Error.Timeout },
+    }
+}
+
+/// Put the socket back after a call had it. What was there is only the `Gone`
+/// placeholder, which is consumed like any other link.
+priv fn put_link(mut c: Conn, move link: Link) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let old: Link = std.mem.replace(mut c.link, move link)
+    close_link(move old)
+}
+
+priv fn send(mut c: Conn, b: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    if c.dead { fail Error.Closed }
+    let link: Link = std.mem.replace(mut c.link, Link.Gone)
+    let problem: Option<Error> = Option<Error>.None
+    match move link {
+        .Bare(fd) => {
+            let failed: Option<str> = try {
+                std.sys.Net.send(fd, b.view_of())?
+                Option<str>.None
+            } catch { e => Option<str>.Some { value: std.text.show(e) } }
+            if failed is .Some(text) { problem = Option<Error>.Some { value: Error.Io(text.clone()) } }
+            put_link(mut c, Link.Bare(move fd))
+        },
+        .Secure(stream) => {
+            let (back, failed) = tls_send(move stream, mut c.poll, b.view_of(), c.timeout_ms)
+            problem = failed
+            put_link(mut c, Link.Secure(move back))
+        },
+        .Gone => problem = Option<Error>.Some { value: Error.Closed },
+    }
+    if problem is .Some(why) { broken(mut c, why.clone())? }
+}
+
+/// Wait for bytes and add them to the buffer.
+priv fn receive(mut c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let link: Link = std.mem.replace(mut c.link, Link.Gone)
+    let problem: Option<Error> = Option<Error>.None
+    match move link {
+        .Bare(fd) => {
+            let got: Result<(), Error> = try {
+                ready(mut c.poll, fd.borrow(), std.sys.Interest.of(.Readable), c.timeout_ms)?
+                let n: Result<u64, str> = try {
+                    .Ok(std.sys.Net.recv_upto(fd, mut c.inbuf, 65536u64)?)
+                } catch { e => .Err(std.text.show(e)) }
+                match n {
+                    .Err(text) => fail Error.Io(text.clone()),
+                    .Ok(count) => if count == 0u64 { fail Error.Io("the server closed the connection".concat("")) },
+                }
+                .Ok(())
+            } catch { e => .Err(e) }
+            if got is .Err(e) { problem = Option<Error>.Some { value: e.clone() } }
+            put_link(mut c, Link.Bare(move fd))
+        },
+        .Secure(stream) => {
+            let (back, failed) = tls_receive(move stream, mut c.poll, mut c.inbuf, c.timeout_ms)
+            problem = failed
+            put_link(mut c, Link.Secure(move back))
+        },
+        .Gone => problem = Option<Error>.Some { value: Error.Closed },
+    }
+    if problem is .Some(why) { broken(mut c, why.clone())? }
+}
+
+/// The next whole message.
+priv fn message(mut c: Conn) -> Node needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    if c.dead { fail Error.Closed }
+    loop {
+        let at: Cursor = Cursor { at: 0u64 }
+        let got: Result<Node, Stop> = try { .Ok(decode(c.inbuf, mut at, 0u64)?) } catch { e => .Err(e) }
+        match move got {
+            .Ok(node) => {
+                c.inbuf.consume(at.at)
+                return node
+            },
+            .Err(stop) => match stop {
+                Stop.More => receive(mut c)?,
+                Stop.Bad(why) => broken(mut c, Error.Protocol(why.clone()))?,
+            },
+        }
+    }
+    Node.Nil
+}
+
+priv fn item(n: Node, i: u64) -> Node fails { Error } {
+    match n {
+        Node.Arr(xs) => {
+            if i >= xs.len() { fail Error.Protocol("a reply is too short".concat("")) }
+            xs[i].clone()
+        },
+        _ => fail Error.Protocol("expected an array in a reply".concat("")),
+    }
+}
+
+priv fn length(n: Node) -> u64 {
+    match n { Node.Arr(xs) => xs.len(), _ => 0u64 }
+}
+
+priv fn number(n: Node) -> i64 {
+    match n { Node.Int(i) => i, _ => 0 }
+}
+
+priv fn text_of(n: Node) -> str {
+    match n {
+        Node.Narrow(bs) => narrow_text(bs.view_of()),
+        Node.Wide(bs) => narrow_text(bs.view_of()),
+        _ => "".concat(""),
+    }
+}
+
+priv fn value_of(n: Node) -> Value fails { Error } {
+    match n {
+        Node.Nil => Value.Null,
+        Node.Int(i) => Value.Int(i),
+        Node.Narrow(bs) => Value.Text(narrow_text(bs.view_of())),
+        Node.Wide(bs) => Value.Text(narrow_text(bs.view_of())),
+        Node.Bin(bs) => Value.Bytes(bs.clone()),
+        Node.Float(f) => Value.Float(f),
+        Node.Decimal(t) => Value.Decimal(t.clone()),
+        Node.Stamp(d) => Value.DateTime(d),
+        Node.Long(tag) => Value.Long(tag),
+        Node.Arr(_) => fail Error.Protocol("a row holds an array".concat("")),
+    }
+}
+
+/// The result part of the next reply to request `wanted`. Late replies to
+/// earlier requests are dropped.
+priv fn answer(mut c: Conn, wanted: i64) -> Node needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    loop {
+        let m: Node = message(mut c)?
+        if number(item(m, 1u64)?) == wanted { return item(m, 2u64)? }
+    }
+    Node.Nil
+}
+
+priv fn server_error(body: Node) -> Error fails { Error } {
+    let state: str = text_of(item(body, 1u64)?)
+    let message: str = text_of(item(body, 2u64)?)
+    let code: str = server_code(message)
+    Error.Server { state, code, message }
+}
+
+priv fn take_number(mut c: Conn) -> i64 {
+    let n: i64 = c.next
+    c.next += 1
+    n
+}
+
+// ---- connecting ----
+
+priv fn handshake(mut c: Conn, cfg: Config) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let n: i64 = take_number(mut c)
+    let b = request(n, "caller_identification", 1u64)
+    put_nil(mut b)
+    send(mut c, b)?
+    let who: Node = item(answer(mut c, n)?, 0u64)?
+    let session: Node = item(who, 1u64)?
+
+    // The server says how it wants the password: 1 as is, 2 scrambled, else a digest.
+    let wanted: i64 = 0
+    if length(who) > 2u64 {
+        let opts: Node = item(who, 2u64)?
+        let i: u64 = 0u64
+        while i + 1u64 < length(opts) {
+            if text_of(item(opts, i)?) == "SQL_ENCRYPTION_ON_PASSWORD" { wanted = number(item(opts, i + 1u64)?) }
+            i += 2u64
+        }
+    }
+    if wanted == 2 { fail Error.Usage("the server asks for a scrambled password, which is not supported".concat("")) }
+
+    let n2: i64 = take_number(mut c)
+    let login = request(n2, "SCON", 4u64)
+    put_narrow(mut login, cfg.user)
+    if wanted == 1 {
+        if cfg.security is .Plain && !cfg.allow_cleartext_password {
+            fail Error.Usage("the server asks for the password as it is; set allow_cleartext_password to send it".concat(""))
+        }
+        put_narrow(mut login, cfg.password)
+    } else {
+        let seed = std.bytes.Bytes.new()
+        match session {
+            Node.Narrow(bs) => seed.push_bytes(bs.view_of()),
+            _ => fail Error.Protocol("no session name".concat("")),
+        }
+        seed.push_bytes(cfg.user)
+        seed.push_bytes(cfg.password)
+        let digest: [u8; 16] = std.crypto.md5(seed.view_of())
+        put_narrow(mut login, digest)
+    }
+    put_narrow(mut login, "05.12.3039")
+    put_array(mut login, 7u64)
+    put_narrow(mut login, "blood-virtuoso")
+    put_int(mut login, 0)
+    put_narrow(mut login, "")
+    put_narrow(mut login, "")
+    put_narrow(mut login, "")
+    put_int(mut login, 0)
+    put_narrow(mut login, "")
+    send(mut c, login)?
+
+    let result: Node = answer(mut c, n2)?
+    let first: Node = item(result, 0u64)?
+    // Success nests the login answer in an array; a refusal does not.
+    if !(first is .Arr(_)) { fail Error.Login }
+    let kind: i64 = number(item(first, 0u64)?)
+    if kind == QA_ERROR { fail server_error(first)? }
+    if kind != QA_LOGIN { fail Error.Login }
+    c.version = text_of(item(first, 2u64)?)
+}
+
+/// Open a connection and log in.
+pub fn connect(cfg: Config) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let addr: std.sys.SocketAddr = if cfg.host == "localhost" {
+        std.sys.SocketAddr.localhost(cfg.port)
+    } else {
+        try { std.sys.SocketAddr.parse_ip(cfg.host, cfg.port)? } catch {
+            std.Malformed { .. } => fail Error.Usage("host must be an IP address or localhost".concat("")),
+        }
+    }
+    let poll: std.sys.Poller = try { std.sys.Poll.open()? } catch { e => fail Error.Io(std.text.show(e)) }
+    let wait: Option<std.os.Timespec> = if cfg.timeout_ms == 0u64 {
+        Option<std.os.Timespec>.None
+    } else {
+        Option<std.os.Timespec>.Some { value: std.os.Timespec { sec: (cfg.timeout_ms / 1000u64).to_i64(), nsec: ((cfg.timeout_ms % 1000u64) * 1_000_000u64).to_i64() } }
+    }
+    let fd: std.os.Fd = try { std.sys.Net.connect(addr, wait)? } catch { e => fail Error.Io(std.text.show(e)) }
+    let link: Link = open_link(move fd, mut poll, cfg)?
+    let c: Conn = Conn {
+        link: move link, poll: move poll, inbuf: std.bytes.Bytes.new(), next: 1, dead: false, manual: false, failed: false, isolation: 4,
+        text_mode: cfg.text_mode, timeout_ms: cfg.timeout_ms, version: "".concat(""),
+    }
+    let failed: Option<Error> = try {
+        handshake(mut c, cfg)?
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    if failed is .Some(why) {
+        let reason: Error = why.clone()
+        Conn.shut(move c)
+        fail reason
+    }
+    c
+}
+
+priv fn Conn.shut(move c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Conn { link, poll, .. } = move c
+    let p: std.sys.Poller = move poll
+    std.sys.Poll.close(mut p) ?? ()
+    close_link(move link)
+}
+
+/// Roll back an open transaction, as far as the server can still be reached,
+/// and close.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if c.manual && !c.dead {
+        try { c.rollback()? } catch { _e => () }
+    }
+    Conn.shut(move c)
+}
+
+// ---- statements ----
+
+/// Statement options: concurrency, -, max rows, txn timeout, prefetch,
+/// autocommit, rpc timeout, cursor type, keyset, bookmarks, isolation (4 is
+/// repeatable read).
+priv fn put_options(mut b: std.bytes.Bytes, autocommit: bool, isolation: i64) {
+    let opts: [i64; 11] = [1, 0, 0, 0, 100, if autocommit { 1 } else { 0 }, 0, 0, 0, 1, isolation]
+    put_longs(mut b, opts)
+}
+
+/// The server takes SQL only as a narrow string. With non-ASCII text in it, the
+/// `utf8_execs` marker tells it to read the bytes as UTF-8.
+priv fn put_sql(mut b: std.bytes.Bytes, query: str, mode: TextMode) {
+    let bytes: [u8] = query
+    let ascii: bool = true
+    for i in 0u64..bytes.len() { if bytes[i] >= 128u8 { ascii = false } }
+    if ascii || mode is TextMode.Utf8Bytes {
+        put_narrow(mut b, query)
+    } else {
+        put_narrow(mut b, "\n--utf8_execs=yes\n".concat(query))
+    }
+}
+
+priv fn columns_of(body: Node) -> Vec<Column> fails { Error } {
+    let out: Vec<Column> = Vec.new<Column>()
+    let meta: Node = item(body, 1u64)?
+    if length(meta) == 0u64 { return out }
+    let cols: Node = item(meta, 0u64)?
+    for i in 0u64..length(cols) {
+        let col: Node = item(cols, i)?
+        out.push(Column {
+            name: text_of(item(col, 0u64)?),
+            type_tag: number(item(col, 1u64)?),
+            scale: number(item(col, 2u64)?),
+            precision: number(item(col, 3u64)?),
+        })
+    }
+    out
+}
+
+priv fn free_statement(mut c: Conn, id: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let n: i64 = take_number(mut c)
+    let b = request(n, "FRST", 2u64)
+    put_narrow(mut b, id)
+    put_int(mut b, 1)
+    send(mut c, b)?
+    let _done: Node = answer(mut c, n)?
+}
+
+/// EXEC: [id, sql or nil, cursor name, [parameters], nil, options], then
+/// collect rows, fetching batch after batch.
+priv fn execute(mut c: Conn, id: str, query: Option<str>, params: [Param], max_rows: u64) -> ResultSet needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    if c.failed { fail Error.Aborted }
+    let n: i64 = take_number(mut c)
+    let b = request(n, "EXEC", 6u64)
+    put_narrow(mut b, id)
+    match query {
+        Option.Some { value: q } => put_sql(mut b, q, c.text_mode),
+        Option.None => put_nil(mut b),
+    }
+    put_narrow(mut b, id)
+    put_array(mut b, 1u64)
+    put_array(mut b, params.len())
+    for i in 0u64..params.len() { put_param(mut b, params[i], c.text_mode) }
+    put_nil(mut b)
+    put_options(mut b, !c.manual, c.isolation)
+    send(mut c, b)?
+
+    let out: ResultSet = ResultSet { columns: Vec.new<Column>(), rows: Vec.new<Vec<Value>>(), affected: Option<i64>.None, truncated: false }
+    let in_batch: u64 = 0u64
+    loop {
+        let body: Node = item(answer(mut c, n)?, 0u64)?
+        // A bare number ends the result; nil means another result follows.
+        if body is .Int(_) { break }
+        if body is .Nil { continue }
+        let kind: i64 = number(item(body, 0u64)?)
+        if kind == QA_ERROR {
+            if c.manual { c.failed = true }
+            fail server_error(body)?
+        }
+        if kind == QA_COMPILED { out.columns = columns_of(body)? }
+        if kind == QA_ROWS_AFFECTED {
+            out.affected = Option<i64>.Some { value: number(item(body, 1u64)?) }
+            break
+        }
+        if kind == QA_ROW || kind == QA_ROW_LAST {
+            if max_rows > 0u64 && out.rows.len() == max_rows {
+                out.truncated = true
+                break
+            }
+            let row: Vec<Value> = Vec.new<Value>()
+            for i in 1u64..length(body) { row.push(value_of(item(body, i)?)?) }
+            out.rows.push(move row)
+            in_batch += 1u64
+            if kind == QA_ROW_LAST || in_batch == PREFETCH {
+                in_batch = 0u64
+                let more: i64 = take_number(mut c)
+                let f = request(more, "FTCH", 2u64)
+                put_narrow(mut f, id)
+                put_int(mut f, n)
+                send(mut c, f)?
+            }
+        }
+    }
+    out
+}
+
+/// Run one statement and collect at most `max_rows` rows (0 is no limit).
+pub fn Conn.query_limited(mut c: Conn, query: str, params: [Param], max_rows: u64) -> ResultSet needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    check_params(query, params.len())?
+    check_schema_change(c.manual, query)?
+    let id: str = "q".concat(std.text.show(c.next))
+    let got: Result<ResultSet, Error> = try {
+        .Ok(execute(mut c, id, Option<str>.Some { value: query.clone() }, params, max_rows)?)
+    } catch { e => .Err(e) }
+    // The server keeps a statement until told otherwise, also one that failed.
+    if !c.dead { free_statement(mut c, id)? }
+    match move got {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+/// Run one statement.
+pub fn Conn.query(mut c: Conn, query: str, params: [Param]) -> ResultSet needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    c.query_limited(query, params, 0u64)?
+}
+
+pub fn Conn.prepare(mut c: Conn, query: str) -> Statement needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    check_params(query, 0u64)?
+    check_schema_change(c.manual, query)?
+    if c.failed { fail Error.Aborted }
+    let n: i64 = take_number(mut c)
+    let id: str = "p".concat(std.text.show(n))
+    let b = request(n, "PREP", 4u64)
+    put_narrow(mut b, id)
+    put_sql(mut b, query, c.text_mode)
+    put_int(mut b, 0)
+    put_options(mut b, !c.manual, c.isolation)
+    send(mut c, b)?
+    let body: Node = item(answer(mut c, n)?, 0u64)?
+    if body is .Arr(_) {
+        if number(item(body, 0u64)?) == QA_ERROR {
+            if c.manual { c.failed = true }
+            fail server_error(body)?
+        }
+    }
+    // An EXEC of a prepared statement does not describe its columns again.
+    let columns: Vec<Column> = if body is .Arr(_) { columns_of(body)? } else { Vec.new<Column>() }
+    Statement { id, columns }
+}
+
+pub fn Conn.run(mut c: Conn, st: Statement, params: [Param]) -> ResultSet needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    check_params("", params.len())?
+    let out: ResultSet = execute(mut c, st.id, Option<str>.None, params, 0u64)?
+    if out.columns.len() == 0u64 { out.columns = st.columns.clone() }
+    out
+}
+
+pub fn Conn.drop_statement(mut c: Conn, move st: Statement) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    free_statement(mut c, st.id)?
+}
+
+// ---- transactions ----
+
+/// Statements after this take effect only at `commit`.
+pub fn Conn.begin(mut c: Conn) fails { Error } {
+    if c.dead { fail Error.Closed }
+    if c.manual { fail Error.Usage("a transaction is already open; Virtuoso has no savepoints".concat("")) }
+    c.manual = true
+    c.isolation = 4
+}
+
+/// `begin` at serializable isolation.
+pub fn Conn.begin_serializable(mut c: Conn) fails { Error } {
+    c.begin()?
+    c.isolation = 8
+}
+
+priv fn end_transaction(mut c: Conn, how: i64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    if !c.manual { fail Error.Usage("no transaction is open".concat("")) }
+    if c.failed && how == 0 {
+        // Never report a commit of work the server may have thrown away.
+        end_transaction(mut c, 1)?
+        fail Error.Aborted
+    }
+    let n: i64 = take_number(mut c)
+    let b = request(n, "TRXC", 2u64)
+    put_int(mut b, how)
+    put_nil(mut b)
+    send(mut c, b)?
+    let result: Node = answer(mut c, n)?
+    // Either way the transaction is over.
+    c.manual = false
+    c.failed = false
+    c.isolation = 4
+    let first: Node = item(result, 0u64)?
+    if first is .Arr(_) { fail server_error(first)? }
+}
+
+pub fn Conn.commit(mut c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } { end_transaction(mut c, 0)? }
+
+pub fn Conn.rollback(mut c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } { end_transaction(mut c, 1)? }

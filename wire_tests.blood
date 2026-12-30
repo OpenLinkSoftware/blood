@@ -1,0 +1,123 @@
+/// Codec tests. No server needed.
+namespace virtuoso
+
+priv fn buf(xs: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(xs)
+    b
+}
+
+priv fn one(xs: [u8]) -> Node fails { Stop } {
+    let c: Cursor = Cursor { at: 0u64 }
+    let n: Node = decode(buf(xs), mut c, 0u64)?
+    assert c.at == xs.len()
+    n
+}
+
+priv fn refused(xs: [u8]) -> bool {
+    let c: Cursor = Cursor { at: 0u64 }
+    try { let _n: Node = decode(buf(xs), mut c, 0u64)?; false } catch { e => e is Stop.Bad(_) }
+}
+
+test "integers survive a round trip at every size boundary" {
+    let cases: [i64; 10] = [0, 127, 128, -128, -129, 2147483647, -2147483648, 2147483648, 9007199254740993, -9007199254740993]
+    for i in 0u64..10u64 {
+        let b = std.bytes.Bytes.new()
+        put_int(mut b, cases[i])
+        let c: Cursor = Cursor { at: 0u64 }
+        assert decode(b, mut c, 0u64)? == Node.Int(cases[i])
+    }
+}
+
+test "strings switch to the long form at 256 bytes" {
+    for n in [255u64, 256u64] {
+        let text = std.bytes.Bytes.new()
+        for _i in 0u64..n { text.push_byte(97u8) }
+        let narrow = std.bytes.Bytes.new()
+        put_narrow(mut narrow, text.view_of())
+        assert narrow.byte(0u64) == (if n < 256u64 { 181u8 } else { 182u8 })
+        let c: Cursor = Cursor { at: 0u64 }
+        let got: Node = decode(narrow, mut c, 0u64)?
+        assert got is Node.Narrow(_)
+        assert c.at == narrow.len()
+        let wide = std.bytes.Bytes.new()
+        put_wide(mut wide, text.view_of())
+        assert wide.byte(0u64) == (if n < 256u64 { 225u8 } else { 226u8 })
+    }
+}
+
+test "a partial message asks for more instead of failing" {
+    let b = request(7, "EXEC", 1u64)
+    put_wide(mut b, "héllo")
+    for cut in 0u64..b.len() {
+        let part = std.bytes.Bytes.new()
+        for i in 0u64..cut { part.push_byte(b.byte(i)) }
+        let c: Cursor = Cursor { at: 0u64 }
+        let more: bool = try { let _n: Node = decode(part, mut c, 0u64)?; false } catch { e => e is Stop.More }
+        assert more
+    }
+}
+
+test "hostile input is refused" {
+    // an unknown tag, a 4 GB string, a huge array, and very deep nesting
+    assert refused([7u8])
+    assert refused([182u8, 255u8, 255u8, 255u8, 255u8])
+    assert refused([193u8, 189u8, 127u8, 255u8, 255u8, 255u8])
+    let deep = std.bytes.Bytes.new()
+    for _i in 0..100 { put_array(mut deep, 1u64) }
+    let c: Cursor = Cursor { at: 0u64 }
+    assert try { let _n: Node = decode(deep, mut c, 0u64)?; false } catch { e => e is Stop.Bad(_) }
+}
+
+test "zero and SQL NULL have different tags" {
+    assert one([180u8])? == Node.Int(0)
+    assert one([204u8])? == Node.Nil
+}
+
+test "decimals keep their sign and leading zero" {
+    assert one([219u8, 3u8, 1u8, 0u8, 5u8])? == Node.Decimal("-0.05".concat(""))
+    assert one([219u8, 3u8, 0u8, 1u8, 66u8])? == Node.Decimal("42".concat(""))
+}
+
+test "server codes are read from the message" {
+    assert server_code("SR175: Uniqueness violation") == "SR175"
+    assert server_code("SQ074: Line 1: syntax error") == "SQ074"
+    assert server_code("plain words: here") == ""
+    assert server_code("SR306 no colon") == ""
+}
+
+test "narrow text falls back to Latin-1" {
+    assert narrow_text([104u8, 233u8]) == "hé"
+    assert narrow_text([104u8, 195u8, 169u8]) == "hé"
+}
+
+test "options and parameters encode as the server expects" {
+    let b = std.bytes.Bytes.new()
+    put_param(mut b, Param.Text("a".concat("")), TextMode.Unicode)
+    assert b.byte(0u64) == 225u8
+    let n = std.bytes.Bytes.new()
+    put_param(mut n, Param.Text("a".concat("")), TextMode.Utf8Bytes)
+    assert n.byte(0u64) == 181u8
+    let z = std.bytes.Bytes.new()
+    put_param(mut z, Param.Null, TextMode.Unicode)
+    assert z.byte(0u64) == 204u8
+}
+
+test "oversized parameter lists are refused before anything is sent" {
+    let marks: str = "?".concat("")
+    for _i in 0..999 { marks = marks.concat(",?") }
+    check_params(marks, 1000u64)?
+    assert try { check_params(marks.concat(",?"), 0u64)?; false } catch { e => e is Error.Usage(_) }
+    assert try { check_params("SELECT ?", 1001u64)?; false } catch { e => e is Error.Usage(_) }
+}
+
+test "schema changes are recognised past comments, and only inside a transaction" {
+    assert changes_schema("CREATE TABLE t (a INTEGER)")
+    assert changes_schema("  -- note\n /* more */ drop table t")
+    assert changes_schema("Alter TABLE t ADD b INTEGER")
+    assert !changes_schema("SELECT 'CREATE'")
+    assert !changes_schema("INSERT INTO created VALUES (1)")
+    assert !changes_schema("") && !changes_schema("/* open")
+    check_schema_change(false, "DROP TABLE t")?
+    assert try { check_schema_change(true, "DROP TABLE t")?; false } catch { e => e is Error.Usage(_) }
+}

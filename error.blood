@@ -1,0 +1,34 @@
+namespace virtuoso;
+
+/// Everything a call can fail with. After `Io`, `Timeout` or `Protocol` the
+/// connection is dead and every later call fails with `Closed`.
+@derive(Eq, Show)
+pub enum Error {
+    Io(str),
+    Timeout,
+    Protocol(str),
+    /// Virtuoso refused the user name or password. It gives no detail.
+    Login,
+    /// An error reported by the server. `code` is the `SR175` style prefix of
+    /// the message, or empty. Two violations can share a `state`, so test `code`.
+    Server { state: str, code: str, message: str },
+    Usage(str),
+    /// The TLS handshake or a protected record failed, including a certificate
+    /// that does not check out.
+    Tls(str),
+    /// A statement failed inside the open transaction. Only `rollback` is
+    /// possible: the server may have dropped the work without saying so.
+    Aborted,
+    Closed,
+}
+
+/// The leading `XX123` token of a server message, or "".
+pub fn server_code(message: str) -> str {
+    let bytes: [u8] = message
+    let n: u64 = 0u64
+    while n < bytes.len() && n < 8u64 && bytes[n] >= 'A' && bytes[n] <= 'Z' { n += 1u64 }
+    let letters: u64 = n
+    while n < bytes.len() && n < 10u64 && bytes[n] >= '0' && bytes[n] <= '9' { n += 1u64 }
+    if letters == 0u64 || n == letters || n >= bytes.len() || bytes[n] != ':' { return "".concat("") }
+    "".concat(message[0u64..n])
+}
