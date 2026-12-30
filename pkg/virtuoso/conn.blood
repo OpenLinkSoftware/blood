@@ -689,6 +689,15 @@ priv fn collect_ids(n: Node, mut into: Vec<Node>) {
     }
 }
 
+/// Virtuoso 7 names an IRI number that stands for nothing with a made-up text,
+/// where Virtuoso 8 gives an error.
+priv fn is_nameless(n: Node, answer: Value) -> bool {
+    match n {
+        Node.IriId(id) => answer == Value.Text("iri_id_".concat(std.text.show(id)).concat("_with_no_name_entry")),
+        _ => false,
+    }
+}
+
 /// Ask the server for the IRIs and literals behind `ids`, many at a time. A
 /// number that stands for nothing fails the request, so those are then asked for
 /// one by one and the bad one is left out. Inside a transaction the error is
@@ -741,7 +750,7 @@ priv fn look_up(mut c: Conn, ids: [Node]) -> Map<i64, Value> needs { std.sys.Net
         if r.rows.len() > 0u64 {
             for i in at..end {
                 let cell: Value = r.rows[0u64][i - at].clone()
-                if cell != Value.Null {
+                if cell != Value.Null && !is_nameless(wanted[i], cell) {
                     if id_key(wanted[i]) is .Some(key) { let _ = found.insert(key, cell) }
                 }
             }
