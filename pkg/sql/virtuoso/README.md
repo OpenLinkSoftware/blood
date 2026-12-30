@@ -44,7 +44,8 @@ statement cache.
 
     VIRT_TEST_PORT=12111 VIRT_TEST_PASSWORD=... blood test pkg/sql/virtuoso
 
-Use a disposable database. Tested on commercial Virtuoso 08.03.3335 only.
+Use a disposable database. Tested on Virtuoso Open Source
+7.2.18-dev (`d166f17`) and commercial Virtuoso 08.03.3335.
 
 ## Core changes
 
