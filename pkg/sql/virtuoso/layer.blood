@@ -15,6 +15,7 @@ pub layer Open(config: PoolConfig): sql.Db, Virtuoso needs { std.sys.Net, std.sy
 
     fn dialect() -> sql.Dialect { .Virtuoso }
     fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(pool, tx, kind, s, params, stmt_id)? }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { pool_run_batch(pool, tx, ops)? }
     fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s)? }
     fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode)? }
     fn commit(tx_id: u64) fails { sql.Error } { pool_end(pool, tx_id, true)? }

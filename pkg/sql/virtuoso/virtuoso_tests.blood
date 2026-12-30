@@ -268,6 +268,18 @@ priv fn bulk_and_migrations() needs { sql.Db, std.test.Asserts } fails { sql.Err
         out.push(sql.int(v))
     })?
     assert added == 3
+    // More rows than one request holds, and a clash in the second request.
+    ignore_drop("sqlv_many")
+    sql.exec_script("CREATE TABLE sqlv_many (id INTEGER PRIMARY KEY)")?
+    let lots: Vec<i64> = Vec.new<i64>()
+    for i: i64 in 0..1201 { lots.push(i) }
+    assert sql.insert_many("sqlv_many", ["id"], lots.view_of(), |v, mut out| { out.push(sql.int(v)) })? == 1201
+    assert sql"SELECT count(*) FROM sqlv_many".scalar<i64>()? == 1201
+    let late: Vec<i64> = Vec.new<i64>()
+    for i: i64 in 2000..2700 { late.push(i) }
+    late.push(5)
+    assert try { let _ = sql.insert_many("sqlv_many", ["id"], late.view_of(), |v, mut out| { out.push(sql.int(v)) })?; false } catch { e => e is sql.Error.UniqueViolation }
+    assert sql"SELECT count(*) FROM sqlv_many".scalar<i64>()? == 1201
     // A duplicate part way through takes the whole insert back.
     let clash: [i64; 3] = [20, 1, 21]
     assert try {

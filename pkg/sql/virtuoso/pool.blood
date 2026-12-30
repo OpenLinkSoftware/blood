@@ -299,6 +299,51 @@ priv fn pool_run(p: Pool, tx: sql.TxScope, kind: sql.BatchKind, query: str, para
     }
 }
 
+/// Ops marked as summed, side by side in a transaction, go to the server as one
+/// request; every other op runs on its own.
+priv fn pool_run_batch(p: Pool, tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    let out: Vec<sql.BatchOut> = Vec.with_capacity<sql.BatchOut>(ops.len())
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let end: u64 = i + 1u64
+        if ops[i].stmt_id == sql.internal.SUMMED_STMT_ID && tx is sql.TxScope.In(_) {
+            while end < ops.len() && ops[end].stmt_id == ops[i].stmt_id && ops[end].sql == ops[i].sql { end += 1u64 }
+        }
+        match tx {
+            .In(id) => {
+                if end - i > 1u64 {
+                    out.push(sql.BatchOut.Exec { changes: pool_run_summed(p, id, ops[i..end])? })
+                    for _k in i + 1u64..end { out.push(sql.BatchOut.Exec { changes: 0 }) }
+                } else {
+                    out.push(pool_run(p, tx, ops[i].kind, ops[i].sql, ops[i].params.view_of(), ops[i].stmt_id)?)
+                }
+            },
+            .Auto => out.push(pool_run(p, tx, ops[i].kind, ops[i].sql, ops[i].params.view_of(), ops[i].stmt_id)?),
+        }
+        i = end
+    }
+    out
+}
+
+priv fn pool_run_summed(p: Pool, tx_id: u64, ops: [sql.BatchOp]) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    let text: str = "".concat("")
+    let sets: Vec<Vec<virtuoso.Param>> = Vec.with_capacity<Vec<virtuoso.Param>>(ops.len())
+    for i in 0u64..ops.len() {
+        let (rewritten, bound) = bind(ops[i].sql, ops[i].params.view_of())?
+        text = rewritten.clone()
+        sets.push(bound.clone())
+    }
+    let lease: Lease = take_tx(p, tx_id)?
+    let ran: Result<i64, virtuoso.Error> = try {
+        .Ok(lease.pc.conn.execute_many(text, sets.view_of())?)
+    } catch { e => .Err(e) }
+    put_tx(p, tx_id, move lease)
+    match move ran {
+        .Err(e) => fail record(p, e),
+        .Ok(total) => total,
+    }
+}
+
 /// Run a script one statement at a time on one connection. Outside a
 /// transaction, statements before a failure stay done.
 priv fn pool_exec_script(p: Pool, script: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {

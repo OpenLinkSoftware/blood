@@ -214,12 +214,13 @@ priv fn begin_insert_plan(
     let cap = dialect.caps().max_bind_params
     let limit = if max_binds is .Some(mb) { std.num.min(cap, mb) } else { cap }
     if ncols > limit { fail .Usage }
-    // Virtuoso has no multi-row `VALUES`.
-    let rows_per_chunk = if dialect is .Virtuoso { 1u64 } else { limit / ncols }
+    // Virtuoso has no multi-row `VALUES`: its chunk is a batch of one-row inserts.
+    let rows_per_chunk = if dialect is .Virtuoso { VIRTUOSO_BATCH_ROWS } else { limit / ncols }
+    let one_statement = dialect is .Virtuoso && row_count == 1u64 || !(dialect is .Virtuoso) && row_count <= rows_per_chunk
     let first_count = std.num.min(row_count, rows_per_chunk)
     let prefix = bulk_format_insert_prefix(dialect, table, cols)
     // Under `InTx` the enclosing transaction already covers every chunk.
-    let own: bool = row_count > rows_per_chunk && !(dialect is .Virtuoso && inside_in_tx())
+    let own: bool = !one_statement && !(dialect is .Virtuoso && inside_in_tx())
     let scope: TxScope = if own { .In(Db.begin(.Immediate)?) } else { .Auto }
     let params = Vec.with_capacity<Val>(first_count * ncols)
     let plan = InsertPlan { dialect, ncols, prefix, stmt: "", stmt_count: 0, params, total: 0 }
@@ -234,16 +235,47 @@ priv fn bulk_move_row_vals(mut plan: InsertPlan, mut row_vals: Vec<Val>) fails {
     }
 }
 
+/// Rows that Virtuoso is sent in one request.
+priv const VIRTUOSO_BATCH_ROWS: u64 = 500u64
+
+/// Insert the pending rows as one batch of one-row statements and give the
+/// number of rows changed.
+priv fn run_one_row_inserts(mut plan: InsertPlan, scope: TxScope, count: u64) -> i64 needs { Db } fails { Error } {
+    if plan.stmt_count != 1u64 {
+        plan.stmt = build_bulk_values_sql(plan.dialect, plan.prefix, 1u64, plan.ncols)
+        plan.stmt_count = 1u64
+    }
+    let ops: Vec<BatchOp> = Vec.with_capacity<BatchOp>(count)
+    for r in 0u64..count {
+        let params: Vec<Val> = Vec.with_capacity<Val>(plan.ncols)
+        for j in 0u64..plan.ncols { params.push(std.mem.replace<Val>(mut plan.params[r * plan.ncols + j], .Null)) }
+        ops.push(BatchOp { kind: BatchKind.Exec, sql: plan.stmt.clone(), params: move params, stmt_id: sql.internal.SUMMED_STMT_ID })
+    }
+    let outs: Vec<BatchOut> = Db.run_batch(scope, ops.view_of())?
+    let changed: i64 = 0
+    for i in 0u64..outs.len() {
+        match outs[i] {
+            BatchOut.Exec { changes } => changed += changes,
+            _ => fail Error.Internal,
+        }
+    }
+    changed
+}
+
 priv fn flush_insert_chunk(
     mut plan: InsertPlan,
     scope: TxScope,
     count: u64,
 ) -> i64 needs { Db } fails { Error } {
-    if count != plan.stmt_count {
-        plan.stmt = build_bulk_values_sql(plan.dialect, plan.prefix, count, plan.ncols)
-        plan.stmt_count = count
+    let changed: i64 = if plan.dialect is .Virtuoso {
+        run_one_row_inserts(mut plan, scope, count)?
+    } else {
+        if count != plan.stmt_count {
+            plan.stmt = build_bulk_values_sql(plan.dialect, plan.prefix, count, plan.ncols)
+            plan.stmt_count = count
+        }
+        db_run_exec(scope, plan.stmt, plan.params.view_of(), 0)?
     }
-    let changed = db_run_exec(scope, plan.stmt, plan.params.view_of(), 0)?
     plan.params.clear()
     if changed > 0 && plan.total > std.i64.MAX - changed { fail .Internal }
     if changed < 0 && plan.total < std.i64.MIN - changed { fail .Internal }

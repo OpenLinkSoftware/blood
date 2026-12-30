@@ -33,11 +33,12 @@ statement cache.
 | `returning_*`, `Update.returning_*` | Not available: no `RETURNING` |
 | `patch_one`, `patch_opt` | Update then read, in one transaction. A patch may change the primary key |
 | `sql.migrate` | Fails with `Usage`: a migration could not be applied atomically |
-| `insert_many` | One statement per row |
+| `insert_many` | One-row inserts, up to 500 in each request |
 | `asc` / `desc` with `NULL`s placed against Virtuoso's order | The expression is evaluated twice |
 | Batches | Run one at a time; outside a transaction, earlier writes stay |
 | Table column types | `bool` is `SMALLINT`, `str` is `NVARCHAR`, bytes are `VARBINARY` |
-| Unsupported values | `sql.Ext` and long values not sent inline |
+| RDF literals | Read as their text; the language and datatype are dropped |
+| Unsupported values | `sql.Ext`, raw stored-literal ids and long values over 64 MiB |
 
 ## Test
 

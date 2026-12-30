@@ -59,6 +59,11 @@ pub enum BatchKind {
     Returning,
 }
 
+/// A `BatchOp.stmt_id` saying that only the sum of `changes` over neighbouring
+/// ops with this id and the same text is read. A backend may then run them as
+/// one request and report the sum on any one of them.
+pub const sql.internal.SUMMED_STMT_ID: u64 = 18_446_744_073_709_551_614u64
+
 /// One parameterized statement executed as part of `Db.run_batch`.
 /// `stmt_id == 0` requests uncached/unnamed execution; a non-zero `stmt_id` opts into the backend
 /// connection's prepared-statement cache when permitted by its `StmtCache` policy.

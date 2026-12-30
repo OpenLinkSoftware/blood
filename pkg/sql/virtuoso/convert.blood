@@ -52,10 +52,11 @@ priv fn to_val(v: virtuoso.Value) -> sql.Val fails { sql.Error } {
         virtuoso.Value.Float(f) => sql.Val.Real(f),
         virtuoso.Value.Decimal(t) => sql.Val.Text(t.clone()),
         virtuoso.Value.Text(t) => sql.Val.Text(t.clone()),
+        virtuoso.Value.Literal { text, .. } => sql.Val.Text(text.clone()),
         virtuoso.Value.Bytes(b) => sql.Val.Bytes(b.clone()),
         virtuoso.Value.DateTime(d) => sql.Val.Text(d.text()),
-        // A long value that was not sent inline cannot be read yet.
-        virtuoso.Value.Long(_) => fail sql.Error.Decode,
+        // A number in place of a literal, or a value too large to fetch.
+        virtuoso.Value.RdfId(_) | virtuoso.Value.Long(_) => fail sql.Error.Decode,
     }
 }
 
