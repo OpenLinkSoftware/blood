@@ -8,7 +8,7 @@ pub fn main() fails { sql.Error } {
     let config = sql.virtuoso.PoolConfig {
         server: virtuoso.Config { host: "localhost", user: "demo", password: "demo", security: .Plain },
     }
-    provide { sql.virtuoso.Open(config), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, tls.Disabled } {
+    provide { sql.virtuoso.Open(config), std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, tls.Disabled } {
         let _n = sql"SELECT ${1i64} + 1".scalar<i64>()?
     }
 }
