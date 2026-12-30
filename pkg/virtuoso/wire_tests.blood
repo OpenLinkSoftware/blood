@@ -133,3 +133,15 @@ test "the scrambled password matches an independent computation" {
     assert other.len() == 34u64
     for i in 0u64..34u64 { assert other[i] == long[i] }
 }
+
+test "a string sent in pieces is put together, and waits for its end" {
+    let b = std.bytes.Bytes.new()
+    for x: u8 in [185u8, 1u8, 182u8, 0u8, 0u8, 0u8, 2u8, 97u8, 98u8, 181u8, 1u8, 99u8] { b.push_byte(x) }
+    let early: Cursor = Cursor { at: 0u64 }
+    assert try { let _ = decode(b, mut early, 0u64)?; false } catch { e => e == Stop.More }
+    b.push_byte(181u8)
+    b.push_byte(0u8)
+    let c: Cursor = Cursor { at: 0u64 }
+    let got: Node = try { decode(b, mut c, 0u64)? } catch { _e => Node.Nil }
+    assert got == Node.Wide([97u8, 98u8, 99u8]) && c.at == b.len()
+}

@@ -12,6 +12,7 @@ const DV_NULL: u8 = 180u8
 const DV_SHORT_STRING: u8 = 181u8
 const DV_STRING: u8 = 182u8
 const DV_C_STRING: u8 = 183u8
+const DV_STRING_SESSION: u8 = 185u8
 const DV_SHORT_INT: u8 = 188u8
 const DV_LONG_INT: u8 = 189u8
 const DV_SINGLE_FLOAT: u8 = 190u8
@@ -20,6 +21,8 @@ const DV_ARRAY: u8 = 193u8
 const DV_ARRAY_OF_LONG_PACKED: u8 = 194u8
 const DV_LIST: u8 = 196u8
 const DV_DB_NULL: u8 = 204u8
+const DV_SHORT_REF: u8 = 205u8
+const DV_REFERENCE: u8 = 206u8
 const DV_BOX_FLAGS: u8 = 207u8
 const DV_TIMESTAMP_OBJ: u8 = 208u8
 const DV_ARRAY_OF_LONG: u8 = 209u8
@@ -35,6 +38,8 @@ const DV_IRI_ID_8: u8 = 244u8
 const DV_RDF: u8 = 246u8
 const DV_RDF_ID: u8 = 248u8
 const DV_RDF_ID_8: u8 = 249u8
+const DV_OBJECT: u8 = 254u8
+const DV_COMPOSITE: u8 = 255u8
 const DV_INT64: u8 = 247u8
 
 /// Limits on what a server may make us hold.
@@ -59,6 +64,12 @@ pub enum Node {
     Long(Vec<Node>),
     /// The number of a stored RDF literal, sent in place of the literal.
     RdfId(i64),
+    /// The number of an IRI, sent in place of the IRI.
+    IriId(i64),
+    /// An instance of a user-defined type: the type's number, then its members.
+    Object(Vec<Node>),
+    /// An object that stays on the server.
+    Reference,
     /// An RDF literal: the value, its datatype number and its language number.
     Literal(Vec<Node>),
     Arr(Vec<Node>),
@@ -115,8 +126,27 @@ pub fn decode(src: std.bytes.Bytes, mut c: Cursor, depth: u64) -> Node fails { S
         let x: i64 = byte(src, mut c)?.to_i64()
         return Node.Int(if x > 127 { x - 256 } else { x })
     }
-    if tag == DV_LONG_INT || tag == DV_IRI_ID { return Node.Int(signed32(big(src, mut c, 4u64)?)) }
-    if tag == DV_INT64 || tag == DV_IRI_ID_8 { return Node.Int((big(src, mut c, 8u64)?).to_i64()) }
+    if tag == DV_LONG_INT { return Node.Int(signed32(big(src, mut c, 4u64)?)) }
+    if tag == DV_INT64 { return Node.Int((big(src, mut c, 8u64)?).to_i64()) }
+    if tag == DV_IRI_ID { return Node.IriId((big(src, mut c, 4u64)?).to_i64()) }
+    if tag == DV_IRI_ID_8 { return Node.IriId((big(src, mut c, 8u64)?).to_i64()) }
+    if tag == DV_STRING_SESSION { return string_session(src, mut c)? }
+    if tag == DV_OBJECT {
+        let parts: Vec<Node> = Vec.new<Node>()
+        parts.push(Node.Int(signed32(big(src, mut c, 4u64)?)))
+        parts.push(decode(src, mut c, depth + 1u64)?)
+        return Node.Object(move parts)
+    }
+    if tag == DV_SHORT_REF || tag == DV_REFERENCE {
+        // The bytes mean something only inside the server.
+        let n: u64 = if tag == DV_SHORT_REF { byte(src, mut c)?.to_u64() } else { big(src, mut c, 4u64)? }
+        let _handle: Vec<u8> = blob(src, mut c, n)?
+        return Node.Reference
+    }
+    if tag == DV_COMPOSITE {
+        let n: u64 = byte(src, mut c)?.to_u64()
+        return Node.Bin(blob(src, mut c, n)?)
+    }
     if tag == DV_SHORT_STRING {
         let n: u64 = byte(src, mut c)?.to_u64()
         return Node.Narrow(blob(src, mut c, n)?)
@@ -190,6 +220,38 @@ pub fn decode(src: std.bytes.Bytes, mut c: Cursor, depth: u64) -> Node fails { S
         fail Stop.Bad("an inline long value is not supported".concat(""))
     }
     fail Stop.Bad("unknown type tag ".concat(std.text.show(tag)))
+}
+
+/// The length of the next piece of a string session.
+priv fn piece(src: std.bytes.Bytes, mut c: Cursor) -> u64 fails { Stop } {
+    let tag: u8 = byte(src, mut c)?
+    if tag == DV_SHORT_STRING { return byte(src, mut c)?.to_u64() }
+    if tag == DV_STRING { return big(src, mut c, 4u64)? }
+    fail Stop.Bad("a bad piece of a long string".concat(""))
+}
+
+/// A very large string: a flag byte, then pieces up to an empty one.
+priv fn string_session(src: std.bytes.Bytes, mut c: Cursor) -> Node fails { Stop } {
+    let utf8: bool = (byte(src, mut c)? & 1u8) != 0u8
+    // Find the end before copying, so a partial message costs nothing.
+    let ahead: Cursor = Cursor { at: c.at }
+    let total: u64 = 0u64
+    loop {
+        let n: u64 = piece(src, mut ahead)?
+        if n == 0u64 { break }
+        total += n
+        if total > MAX_STRING { fail Stop.Bad("a value is too large".concat("")) }
+        if src.len() - ahead.at < n { fail Stop.More }
+        ahead.at += n
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    loop {
+        let n: u64 = piece(src, mut c)?
+        if n == 0u64 { break }
+        for i in 0u64..n { out.push(src.byte(c.at + i)) }
+        c.at += n
+    }
+    if utf8 { Node.Wide(move out) } else { Node.Narrow(move out) }
 }
 
 /// The flag bits of an RDF box.
@@ -371,6 +433,10 @@ pub fn put_param(mut b: std.bytes.Bytes, p: Param, mode: TextMode) {
         Param.Text(s) => match mode {
             TextMode.Unicode => put_wide(mut b, s),
             TextMode.Utf8Bytes => put_narrow(mut b, s),
+        },
+        Param.IriId(n) => {
+            b.push_byte(DV_IRI_ID_8)
+            b.push_u64_be(std.i64.to_u64(n))
         },
         Param.Bytes(bs) => put_sized(mut b, DV_BIN, DV_LONG_BIN, bs.view_of()),
     }
