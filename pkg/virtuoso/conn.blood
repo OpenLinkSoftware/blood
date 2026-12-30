@@ -79,8 +79,8 @@ pub struct Config {
     /// The longest to wait for the server at any one point. 0 waits forever.
     pub timeout_ms: u64 = 30000u64,
     pub text_mode: TextMode = TextMode.Unicode,
-    /// A server may ask for the password as it is. Without TLS that shows it
-    /// to the network, so over `Plain` it is refused unless allowed here.
+    /// A server may ask for the password as it is, or scrambled, which anyone
+    /// can reverse. Over `Plain` both are refused unless allowed here.
     pub allow_cleartext_password: bool = false,
 }
 
@@ -319,16 +319,21 @@ priv fn handshake(mut c: Conn, cfg: Config) needs { std.sys.Net, std.sys.Poll, t
             i += 2u64
         }
     }
-    if wanted == 2 { fail Error.Usage("the server asks for a scrambled password, which is not supported".concat("")) }
 
     let n2: i64 = take_number(mut c)
     let login = request(n2, "SCON", 4u64)
     put_narrow(mut login, cfg.user)
-    if wanted == 1 {
+    if wanted == 1 || wanted == 2 {
+        // Both forms give the password away to anyone who can read the wire.
         if cfg.security is .Plain && !cfg.allow_cleartext_password {
-            fail Error.Usage("the server asks for the password as it is; set allow_cleartext_password to send it".concat(""))
+            fail Error.Usage("the server asks for a readable password; use TLS or set allow_cleartext_password".concat(""))
         }
-        put_narrow(mut login, cfg.password)
+        if wanted == 1 {
+            put_narrow(mut login, cfg.password)
+        } else {
+            let scrambled: Vec<u8> = scramble_password(cfg.user, cfg.password)
+            put_narrow(mut login, scrambled.view_of())
+        }
     } else {
         let seed = std.bytes.Bytes.new()
         match session {
