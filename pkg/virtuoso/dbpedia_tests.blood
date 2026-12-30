@@ -1,6 +1,8 @@
 /// SPASQL over the network: films directed by Spike Lee, from DBpedia. Runs only
-/// when VIRT_TEST_DBPEDIA is set, beside VIRT_TEST_PORT and VIRT_TEST_PASSWORD,
-/// because the server must be able to reach dbpedia.org. It writes nothing.
+/// when VIRT_TEST_DBPEDIA is set, because the server must be able to reach
+/// dbpedia.org. It writes nothing, so it defaults to a standard installation:
+/// port 1111, user `dba`, password `dba`. VIRT_TEST_PORT and VIRT_TEST_PASSWORD
+/// change that.
 namespace virtuoso
 
 /// The server sends what is inside `SERVICE` to DBpedia and joins the answer here.
@@ -41,13 +43,21 @@ priv fn spike_lee_films(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.
     assert found.rows[0u64][0u64] == Value.Text("http://dbpedia.org/resource/Do_the_Right_Thing".concat(""))
 }
 
+priv fn dbpedia_config() -> Config needs { std.sys.Env } {
+    let port: str = std.sys.Env.var_non_empty("VIRT_TEST_PORT") ?? "1111".concat("")
+    let number: u64 = try { std.num.parse_u64(port)? } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    let password: str = std.sys.Env.var_non_empty("VIRT_TEST_PASSWORD") ?? "dba".concat("")
+    Config { host: "localhost".concat(""), port: number.to_u16(), user: "dba".concat(""), password, security: .Plain, timeout_ms: 60000u64 }
+}
+
 test "live: Spike Lee films from DBpedia" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Env.Snapshot, tls.Disabled } {
         if std.sys.Env.var_non_empty("VIRT_TEST_DBPEDIA") is .Some(_) {
-            if config(60000u64, TextMode.Unicode) is .Some(cfg) {
-                try { spike_lee_films(cfg)? } catch { e => { let _e = dbg(e)
-                        assert false } }
-            }
+            try { spike_lee_films(dbpedia_config())? } catch { e => { let _e = dbg(e)
+                    assert false } }
         }
     }
 }
