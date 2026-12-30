@@ -1,0 +1,9 @@
+/// Run a query through the Virtuoso client and print the rows.
+Package {
+    name: "spasql_example"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    deps: [
+        Dep { name: "virtuoso", source: .Path { path: "../.." }, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "tls", caps: [.Fs], source: .Blood },
+    ]
+}

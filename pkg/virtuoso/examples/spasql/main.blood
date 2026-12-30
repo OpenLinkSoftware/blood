@@ -1,0 +1,65 @@
+/// Runs a query through the Blood client and prints the rows, separated by tabs.
+/// With no argument it lists Spike Lee's films from DBpedia, using SPASQL.
+///
+///     blood run spasql_example.main
+///     blood run spasql_example.main -- "SELECT TOP 3 U_NAME FROM DB.DBA.SYS_USERS"
+///
+/// VIRTUOSO_PORT, VIRTUOSO_USER and VIRTUOSO_PASSWORD default to 1111, dba, dba.
+/// It connects without TLS, so only to this machine.
+namespace spasql_example
+
+const SPIKE_LEE_FILMS: str = "SPARQL
+    PREFIX dbo: <http://dbpedia.org/ontology/>
+    PREFIX dbr: <http://dbpedia.org/resource/>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    SELECT DISTINCT ?title
+    WHERE {
+        SERVICE <https://dbpedia.org/sparql> {
+            ?film a dbo:Film ; dbo:director dbr:Spike_Lee ; rdfs:label ?title .
+            FILTER (lang(?title) = 'en')
+        }
+    }
+    ORDER BY ?title"
+
+priv fn cell(v: virtuoso.Value) -> str {
+    match v {
+        virtuoso.Value.Null => "NULL".concat(""),
+        virtuoso.Value.Text(t) => t.clone(),
+        virtuoso.Value.Literal { text, .. } => text.clone(),
+        virtuoso.Value.Int(i) => std.text.show(i),
+        virtuoso.Value.Float(f) => std.text.show(f),
+        virtuoso.Value.Decimal(t) => t.clone(),
+        virtuoso.Value.DateTime(d) => d.text(),
+        other => std.text.show(other),
+    }
+}
+
+pub fn main() fails { virtuoso.Error, std.sys.IoError } {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, tls.Disabled } {
+        let port_text: str = std.sys.Env.var_non_empty("VIRTUOSO_PORT") ?? "1111".concat("")
+        let port: u64 = try { std.num.parse_u64(port_text)? } catch {
+            std.Malformed { .. } => fail virtuoso.Error.Usage("VIRTUOSO_PORT is not a number".concat("")),
+            std.Overflow { .. } => fail virtuoso.Error.Usage("VIRTUOSO_PORT is not a number".concat("")),
+        }
+        let query: str = std.sys.Env.arg(0u64) ?? SPIKE_LEE_FILMS.concat("")
+
+        let c = virtuoso.connect(virtuoso.Config {
+            host: "localhost".concat(""), port: port.to_u16(),
+            user: std.sys.Env.var_non_empty("VIRTUOSO_USER") ?? "dba".concat(""),
+            password: std.sys.Env.var_non_empty("VIRTUOSO_PASSWORD") ?? "dba".concat(""),
+            security: .Plain, timeout_ms: 60000u64,
+        })?
+        defer c.close()
+
+        let found = c.query(query, [])?
+        for i in 0u64..found.rows.len() {
+            let line: str = "".concat("")
+            for j in 0u64..found.rows[i].len() {
+                if j > 0u64 { line = line.concat("\t") }
+                line = line.concat(cell(found.rows[i][j]))
+            }
+            std.sys.Stdio.write_out(line.concat("\n"))?
+        }
+        std.sys.Stdio.write_out("\n${found.rows.len()} rows, through the Blood client from Virtuoso ${c.server_version()}\n")?
+    }
+}

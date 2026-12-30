@@ -13,7 +13,7 @@ client under MIT.
 
 ```blood
 pub fn main() fails { virtuoso.Error, std.sys.IoError } {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, tls.Unaudited } {
+    provide { std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, tls.Unaudited } {
         let c = virtuoso.connect(virtuoso.Config {
             host: "localhost", port: 1112, user: "demo", password: "demo",
             security: .Tls { ca_pem: "-----BEGIN CERTIFICATE----- ...", server_name: "" },
@@ -32,6 +32,16 @@ pub fn main() fails { virtuoso.Error, std.sys.IoError } {
 
 `host` is an IP address or a host name. A name with several addresses is tried
 address by address.
+
+### Try it
+
+`examples/spasql` runs a query and prints the rows. With no query it lists Spike
+Lee's films, which the server fetches from DBpedia:
+
+    VIRTUOSO_PASSWORD=... blood run spasql_example.main
+    VIRTUOSO_PASSWORD=... blood run spasql_example.main -- "SELECT TOP 3 U_NAME FROM DB.DBA.SYS_USERS"
+
+`VIRTUOSO_PORT` defaults to 1111, `VIRTUOSO_USER` and `VIRTUOSO_PASSWORD` to `dba`.
 
 ## TLS
 

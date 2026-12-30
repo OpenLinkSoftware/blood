@@ -1,0 +1,4 @@
+/// The client and the programs that show how to use it.
+Workspace {
+    members: [".", "examples/*"]
+}
