@@ -15,6 +15,8 @@ pub enum Param {
     Float(f64),
     Text(str),
     Bytes(Vec<u8>),
+    /// The number of an IRI, as in the quad table.
+    IriId(i64),
 }
 
 /// A date, time or both, in the zone given by `offset_minutes`.
@@ -43,9 +45,18 @@ pub enum Value {
     /// An RDF literal that carries a datatype or a language. Either is empty
     /// when the literal has none.
     Literal { text: str, datatype: str, language: str },
-    /// The number of a stored RDF literal, which the server sends for a raw
-    /// quad column. Select `__ro2sq(column)` to get the literal.
+    /// The number of a stored RDF literal or of an IRI that the server could
+    /// not turn into its text.
     RdfId(i64),
+    IriId(i64),
+    /// A `vector`.
+    List(Vec<Value>),
+    /// An instance of a user-defined type: the server's number for the type and
+    /// the members in the order they were declared.
+    Object { type_id: i64, members: Vec<Value> },
+    /// An instance of a `SELF AS REF` type. It stays on the server: select its
+    /// members instead.
+    Reference,
     /// A long value too large to fetch. Holds the type tag.
     Long(u8),
 }

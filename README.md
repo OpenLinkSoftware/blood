@@ -77,9 +77,21 @@ Long values (`LONG VARCHAR`, `LONG NVARCHAR`, `LONG VARBINARY`) are fetched
 whole, up to 64 MiB; a larger one arrives as `Value.Long`.
 
 An RDF literal with a language or a datatype arrives as `Value.Literal`; a
-plain one as `Value.Text`, and numbers and dates as themselves. In SQL over the
-quad store, select `__ro2sq(O)` and `id_to_iri(S)`: a raw column gives an IRI's
-number as `Value.Int`, and a stored literal's as `Value.RdfId`.
+plain one as `Value.Text`, and numbers and dates as themselves.
+
+The quad table holds numbers in place of IRIs and most literals. The client asks
+the server for what they stand for, 64 to a request, so `SELECT S, O FROM
+DB.DBA.RDF_QUAD` gives IRIs and literals. For large results
+`SELECT id_to_iri(S), __ro2sq(O)` saves those requests. A number that stands for
+nothing stays one (`Value.IriId`); inside a transaction it is an error.
+
+| Virtuoso value | Arrives as |
+|---|---|
+| Geometry | `Value.Text`, as WKT |
+| XML | `Value.Text` |
+| `vector` | `Value.List` |
+| User-defined type | `Value.Object`: the members in order, and the type's number |
+| `SELF AS REF` type | `Value.Reference`: the object stays on the server, so select its members |
 
 ## Timeouts
 
@@ -110,8 +122,6 @@ The last two are refused over `.Plain` unless `allow_cleartext_password` is set.
 
 ## Limits
 
-- Geometry, XML and user-defined type values are not decoded; one closes the
-  connection.
 - A procedure that returns more than one result set gives an error, after it has
   run. Procedure return values and output parameters are not returned.
 - No cancel.

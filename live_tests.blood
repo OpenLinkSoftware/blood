@@ -321,15 +321,82 @@ priv fn rdf_values() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.R
         assert r.rows[1u64][2u64] == Value.Literal { text: "bonjour".concat(""), datatype: "".concat(""), language: "fr".concat("") }
         assert r.rows[2u64][2u64] == Value.Literal { text: "v".concat(""), datatype: "urn:blood:type".concat(""), language: "".concat("") }
         assert r.rows[3u64][2u64] == Value.Int(42)
-        let raw: ResultSet = c.query("SELECT O, id_to_iri(S) FROM DB.DBA.RDF_QUAD WHERE G = iri_to_id('urn:blood:test')", [])?
-        for i in 0u64..raw.rows.len() { let _o = dbg(raw.rows[i][0u64].clone()) }
+        // The quad table itself: numbers are turned into what they stand for.
+        let raw: ResultSet = c.query("SELECT O, S FROM DB.DBA.RDF_QUAD WHERE G = iri_to_id('urn:blood:test')", [])?
         assert raw.rows.len() == 7u64
+        let kinds: Vec<Value> = Vec.new<Value>()
+        for i in 0u64..raw.rows.len() {
+            kinds.push(dbg(raw.rows[i][0u64].clone()))
+            assert raw.rows[i][1u64] == Value.Text("urn:blood:s".concat(""))
+        }
+        assert kinds.contains(Value.Text("plain".concat(""))) && kinds.contains(Value.Text("urn:blood:o".concat(""))) && kinds.contains(Value.Int(42))
+        assert kinds.contains(Value.Literal { text: "bonjour".concat(""), datatype: "".concat(""), language: "fr".concat("") })
+        assert kinds.contains(Value.Literal { text: "v".concat(""), datatype: "urn:blood:type".concat(""), language: "".concat("") })
+        // One that stands for nothing stays a number.
+        let odd: ResultSet = c.query("SELECT ?, iri_to_id('urn:blood:s')", [Param.IriId(3900000)])?
+        assert dbg(odd.rows[0u64][0u64].clone()) == Value.IriId(3900000) && odd.rows[0u64][1u64] == Value.Text("urn:blood:s".concat(""))
         let whole: ResultSet = c.query("SELECT __ro2sq(O) FROM DB.DBA.RDF_QUAD WHERE G = iri_to_id('urn:blood:test')", [])?
         for i in 0u64..whole.rows.len() {
             let _w = dbg(whole.rows[i][0u64].clone())
             assert !(whole.rows[i][0u64] is Value.RdfId(_))
         }
         let _ = c.query("SPARQL CLEAR GRAPH <urn:blood:test>", [])?
+        assert first(c.query("SELECT 1", [])?) == Value.Int(1)
+    }
+}
+
+/// More IRIs and literals than one look-up request asks for.
+priv fn many_ids() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+    if config(30000u64, TextMode.Unicode) is .Some(cfg) {
+        let c: Conn = connect(cfg)?
+        defer c.close()
+        let _ = c.query("SPARQL CLEAR GRAPH <urn:blood:many>", [])?
+        for part: i64 in 0..5 {
+            let insert: str = "SPARQL INSERT INTO <urn:blood:many> { ".concat("")
+            for k: i64 in 0..40 {
+                let n: str = std.text.show(part * 40 + k)
+                insert = insert.concat("<urn:s").concat(n).concat("> <urn:p> 'literal ").concat(n).concat("' . ")
+            }
+            let _ = c.query(insert.concat("}"), [])?
+        }
+        let r: ResultSet = c.query("SELECT S, O FROM DB.DBA.RDF_QUAD WHERE G = iri_to_id('urn:blood:many')", [])?
+        assert r.rows.len() == 200u64
+        for i in 0u64..r.rows.len() {
+            let subject: str = match r.rows[i][0u64] { Value.Text(t) => t.clone(), _ => "?".concat("") }
+            let object: str = match r.rows[i][1u64] { Value.Text(t) => t.clone(), _ => "!".concat("") }
+            assert std.text.starts_with(subject, "urn:s") && object == "literal ".concat(subject[5u64..subject.len()])
+        }
+        let _ = c.query("SPARQL CLEAR GRAPH <urn:blood:many>", [])?
+    }
+}
+
+/// Geometry, XML, vectors and user-defined types.
+priv fn made_of_others() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+    if config(30000u64, TextMode.Unicode) is .Some(cfg) {
+        let c: Conn = connect(cfg)?
+        defer c.close()
+        assert first(c.query("SELECT st_geomfromtext('LINESTRING(0 0,1 1,2 5)')", [])?) == Value.Text("LINESTRING(0 0,1 1,2 5)".concat(""))
+        assert first(c.query("SELECT xpath_eval('//b', xtree_doc('<a><b>1</b></a>'))", [])?) == Value.Text("<b>1</b>".concat(""))
+        let list: Value = first(c.query("SELECT vector(1, 'a', vector(0, null))", [])?)
+        let inner: Vec<Value> = [Value.Int(0), Value.Null]
+        let outer: Vec<Value> = [Value.Int(1), Value.Text("a".concat("")), Value.List(inner)]
+        assert dbg(list) == Value.List(outer)
+        assert first(c.query("SELECT vector()", [])?) == Value.List(Vec.new<Value>())
+
+        try { let _ = c.query("DROP TYPE DB.DBA.blood_pt", [])? } catch { _e => () }
+        let _ = c.query("CREATE TYPE DB.DBA.blood_pt AS (x INTEGER DEFAULT 5, name VARCHAR DEFAULT 'n')", [])?
+        let made: Value = dbg(first(c.query("SELECT new DB.DBA.blood_pt()", [])?))
+        let members: Vec<Value> = match made { Value.Object { members, .. } => members.clone(), _ => Vec.new<Value>() }
+        assert members == [Value.Int(5), Value.Text("n".concat(""))]
+        try { let _ = c.query("DROP TYPE DB.DBA.blood_ref", [])? } catch { _e => () }
+        let _ = c.query("CREATE TYPE DB.DBA.blood_ref AS (x INTEGER DEFAULT 5) SELF AS REF", [])?
+        assert dbg(first(c.query("SELECT new DB.DBA.blood_ref()", [])?)) == Value.Reference
+
+        // XML large enough to be sent in pieces.
+        procedure(mut c, "DB.DBA.blood_xml", "declare s any; declare i integer; s := string_output(); http('<a>', s); for (i := 0; i < 400; i := i + 1) http(repeat('z', 10000), s); http('</a>', s); return xtree_doc(s);")?
+        let size: u64 = size_of(first(c.query("SELECT DB.DBA.blood_xml()", [])?))
+        let _s = dbg("xml ".concat(std.text.show(size)))
+        assert size >= 4000007u64
         assert first(c.query("SELECT 1", [])?) == Value.Int(1)
     }
 }
@@ -394,6 +461,8 @@ test "live: suite" {
             procedures()?
             long_values()?
             rdf_values()?
+            many_ids()?
+            made_of_others()?
             many_runs()?
         } catch { e => { let _e = dbg(e)
             assert false } }

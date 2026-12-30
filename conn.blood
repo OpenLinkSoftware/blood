@@ -4,6 +4,9 @@ namespace virtuoso;
 /// Rows the server sends before it waits for `FTCH`.
 const PREFETCH: u64 = 100u64
 
+/// IRIs and stored literals asked for in one request.
+const LOOK_UP_IDS: u64 = 64u64
+
 /// The largest long value that is fetched.
 const MAX_LONG: i64 = 67_108_864
 
@@ -143,6 +146,8 @@ pub linear struct Conn {
     priv version: str,
     /// Names of RDF datatypes and languages seen so far.
     priv names: Vec<RdfName>,
+    /// Set while IRIs and literals are looked up, which must not start another.
+    priv looking_up: bool,
 }
 
 pub fn Conn.server_version(c: Conn) -> str { c.version.clone() }
@@ -299,10 +304,15 @@ priv fn text_of(n: Node) -> str {
     }
 }
 
+/// Whether a value needs `resolve`, because it is made of others or because
+/// the server has to be asked for part of it.
+priv fn is_compound(n: Node) -> bool {
+    n is .Long(_) || n is .Literal(_) || n is .RdfId(_) || n is .IriId(_) || n is .Arr(_) || n is .Object(_)
+}
+
 priv fn value_of(n: Node) -> Value fails { Error } {
     match n {
         Node.Nil => Value.Null,
-        Node.RdfId(id) => Value.RdfId(id),
         Node.Int(i) => Value.Int(i),
         Node.Narrow(bs) => Value.Text(narrow_text(bs.view_of())),
         Node.Wide(bs) => Value.Text(narrow_text(bs.view_of())),
@@ -310,10 +320,8 @@ priv fn value_of(n: Node) -> Value fails { Error } {
         Node.Float(f) => Value.Float(f),
         Node.Decimal(t) => Value.Decimal(t.clone()),
         Node.Stamp(d) => Value.DateTime(d),
-        Node.Long(parts) => Value.Long(number(parts[0u64].clone()).to_u8()),
-        // Replaced once its datatype and language names are known.
-        Node.Literal(parts) => Value.Literal { text: literal_text(parts[0u64].clone())?, datatype: "".concat(""), language: "".concat("") },
-        Node.Arr(_) => fail Error.Protocol("a row holds an array".concat("")),
+        Node.Reference => Value.Reference,
+        _ => fail Error.Protocol("an unexpected value in a row".concat("")),
     }
 }
 
@@ -469,7 +477,7 @@ pub fn connect(cfg: Config) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.C
     let link: Link = open_link(move fd, mut poll, cfg, deadline)?
     let c: Conn = Conn {
         link: move link, poll: move poll, inbuf: std.bytes.Bytes.new(), next: 1, dead: false, manual: false, failed: false, isolation: 4,
-        text_mode: cfg.text_mode, timeout_ms: cfg.timeout_ms, deadline, version: "".concat(""), names: Vec.new<RdfName>(),
+        text_mode: cfg.text_mode, timeout_ms: cfg.timeout_ms, deadline, version: "".concat(""), names: Vec.new<RdfName>(), looking_up: false,
     }
     let failed: Option<Error> = try {
         handshake(mut c, cfg)?
@@ -632,8 +640,12 @@ priv fn execute(mut c: Conn, id: str, query: Option<str>, params: [Param], max_r
                 let row: Vec<Value> = Vec.new<Value>()
                 for i in 1u64..length(body) {
                     let cell: Node = item(body, i)?
-                    row.push(value_of(cell.clone())?)
-                    if cell is .Long(_) || cell is .Literal(_) { pending.push(Pending { row: out.rows.len(), col: i - 1u64, node: cell }) }
+                    if is_compound(cell) {
+                        row.push(Value.Null)
+                        pending.push(Pending { row: out.rows.len(), col: i - 1u64, node: cell })
+                    } else {
+                        row.push(value_of(cell)?)
+                    }
                 }
                 out.rows.push(move row)
             }
@@ -646,23 +658,126 @@ priv fn execute(mut c: Conn, id: str, query: Option<str>, params: [Param], max_r
     }
     if extra { fail Error.Usage("the statement returned more than one result set".concat("")) }
     // Only now is the reply read to its end and other requests can be made.
+    let ids: Vec<Node> = Vec.new<Node>()
+    for i in 0u64..pending.len() { collect_ids(pending[i].node, mut ids) }
+    let known_ids: Map<i64, Value> = look_up(mut c, ids.view_of())?
     for i in 0u64..pending.len() {
-        let row: u64 = pending[i].row
         let col: u64 = pending[i].col
-        let node: Node = pending[i].node.clone()
         let binary: bool = col < out.columns.len() && out.columns[col].type_tag == DV_BLOB_BIN.to_i64()
-        let value: Value = match node {
-            Node.Long(parts) => long_value(mut c, parts.view_of(), binary)?,
-            Node.Literal(parts) => {
-                let datatype: str = rdf_name(mut c, false, number(parts[1u64].clone()))?
-                let language: str = rdf_name(mut c, true, number(parts[2u64].clone()))?
-                let text: str = literal_text(parts[0u64].clone())?
-                if datatype.len() == 0u64 && language.len() == 0u64 { Value.Text(text.clone()) } else { Value.Literal { text, datatype, language } }
-            },
-            _ => Value.Null,
-        }
-        out.rows[row][col] = value
+        let value: Value = resolve(mut c, pending[i].node, binary, known_ids)?
+        out.rows[pending[i].row][col] = value
     }
+    out
+}
+
+/// IRIs and literals are numbered apart; one map holds both.
+priv fn id_key(n: Node) -> Option<i64> {
+    match n {
+        Node.RdfId(id) => Option<i64>.Some { value: id },
+        // Never the number of a literal, which is not negative.
+        Node.IriId(id) => Option<i64>.Some { value: -1 - id },
+        _ => Option<i64>.None,
+    }
+}
+
+priv fn collect_ids(n: Node, mut into: Vec<Node>) {
+    match n {
+        Node.RdfId(_) | Node.IriId(_) => into.push(n.clone()),
+        Node.Arr(xs) => for i in 0u64..xs.len() { collect_ids(xs[i], mut into) },
+        Node.Object(xs) => for i in 0u64..xs.len() { collect_ids(xs[i], mut into) },
+        _ => (),
+    }
+}
+
+/// Ask the server for the IRIs and literals behind `ids`, many at a time. A
+/// number that stands for nothing fails the request, so those are then asked for
+/// one by one and the bad one is left out. Inside a transaction the error is
+/// passed on, because a failed statement may have ended the transaction.
+priv fn look_up(mut c: Conn, ids: [Node]) -> Map<i64, Value> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let found: Map<i64, Value> = Map.new<i64, Value>()
+    // An answer that is a number again is given out as it is.
+    if c.looking_up { return found }
+    let wanted: Vec<Node> = Vec.new<Node>()
+    let seen: Set<i64> = Set.new<i64>()
+    for i in 0u64..ids.len() {
+        if id_key(ids[i]) is .Some(key) {
+            if seen.insert(key) { wanted.push(ids[i].clone()) }
+        }
+    }
+    let at: u64 = 0u64
+    let one_by_one_to: u64 = 0u64
+    while at < wanted.len() {
+        let size: u64 = if at < one_by_one_to { 1u64 } else { LOOK_UP_IDS }
+        let end: u64 = if wanted.len() - at > size { at + size } else { wanted.len() }
+        let query: str = "SELECT ".concat("")
+        let params: Vec<Param> = Vec.new<Param>()
+        for i in at..end {
+            if i > at { query = query.concat(", ") }
+            match wanted[i] {
+                Node.IriId(id) => {
+                    query = query.concat("id_to_iri(?)")
+                    params.push(Param.IriId(id))
+                },
+                Node.RdfId(id) => {
+                    query = query.concat("__ro2sq(rdf_box_from_ro_id(?))")
+                    params.push(Param.Int(id))
+                },
+                _ => (),
+            }
+        }
+        let id: str = "i".concat(std.text.show(c.next))
+        c.looking_up = true
+        let got: Result<ResultSet, Error> = try { .Ok(execute(mut c, id, Option<str>.Some { value: query }, params.view_of(), 0u64, Vec.new<Column>())?) } catch { e => .Err(e) }
+        c.looking_up = false
+        if !c.dead { free_statement(mut c, id)? }
+        let r: ResultSet = match move got {
+            .Ok(set) => set,
+            .Err(e) => {
+                if c.manual || !(e is Error.Server { .. }) { fail e }
+                if end - at > 1u64 { one_by_one_to = end } else { at = end }
+                continue
+            },
+        }
+        if r.rows.len() > 0u64 {
+            for i in at..end {
+                let cell: Value = r.rows[0u64][i - at].clone()
+                if cell != Value.Null {
+                    if id_key(wanted[i]) is .Some(key) { let _ = found.insert(key, cell) }
+                }
+            }
+        }
+        at = end
+    }
+    found
+}
+
+/// The value of a node, asking the server for what is missing.
+priv fn resolve(mut c: Conn, n: Node, binary: bool, ids: Map<i64, Value>) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    match n {
+        Node.Long(parts) => long_value(mut c, parts.view_of(), binary)?,
+        Node.Literal(parts) => {
+            let datatype: str = rdf_name(mut c, false, number(parts[1u64].clone()))?
+            let language: str = rdf_name(mut c, true, number(parts[2u64].clone()))?
+            let text: str = literal_text(parts[0u64].clone())?
+            if datatype.len() == 0u64 && language.len() == 0u64 { Value.Text(text) } else { Value.Literal { text, datatype, language } }
+        },
+        Node.RdfId(id) => ids.get(id) ?? Value.RdfId(id),
+        Node.IriId(id) => ids.get(-1 - id) ?? Value.IriId(id),
+        Node.Arr(xs) => Value.List(resolve_all(mut c, xs.view_of(), ids)?),
+        Node.Object(parts) => {
+            let members: Vec<Value> = match parts[1u64].clone() {
+                Node.Arr(xs) => resolve_all(mut c, xs.view_of(), ids)?,
+                other => resolve_all(mut c, [other.clone()], ids)?,
+            }
+            Value.Object { type_id: number(parts[0u64].clone()), members }
+        },
+        _ => value_of(n)?,
+    }
+}
+
+priv fn resolve_all(mut c: Conn, xs: [Node], ids: Map<i64, Value>) -> Vec<Value> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let out: Vec<Value> = Vec.with_capacity<Value>(xs.len())
+    for i in 0u64..xs.len() { out.push(resolve(mut c, xs[i], false, ids)?) }
     out
 }
 
