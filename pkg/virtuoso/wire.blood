@@ -32,6 +32,9 @@ const DV_WIDE: u8 = 225u8
 const DV_LONG_WIDE: u8 = 226u8
 const DV_IRI_ID: u8 = 243u8
 const DV_IRI_ID_8: u8 = 244u8
+const DV_RDF: u8 = 246u8
+const DV_RDF_ID: u8 = 248u8
+const DV_RDF_ID_8: u8 = 249u8
 const DV_INT64: u8 = 247u8
 
 /// Limits on what a server may make us hold.
@@ -52,7 +55,12 @@ pub enum Node {
     Float(f64),
     Decimal(str),
     Stamp(DateTime),
-    Long(u8),
+    /// A long value's handle: tag, seven numbers, then the page list as sent.
+    Long(Vec<Node>),
+    /// The number of a stored RDF literal, sent in place of the literal.
+    RdfId(i64),
+    /// An RDF literal: the value, its datatype number and its language number.
+    Literal(Vec<Node>),
     Arr(Vec<Node>),
 }
 
@@ -164,15 +172,73 @@ pub fn decode(src: std.bytes.Bytes, mut c: Cursor, depth: u64) -> Node fails { S
         return Node.Arr(move xs)
     }
     if tag == DV_BLOB_HANDLE || tag == DV_BLOB_WIDE_HANDLE {
-        // Seven numbers and a page list. Read them so the stream stays in step.
-        for _i in 0..7 { let _n: u64 = big(src, mut c, 4u64)? }
+        // Seven numbers and a page list, which is kept as bytes to be sent back.
+        let parts: Vec<Node> = Vec.new<Node>()
+        parts.push(Node.Int(tag.to_i64()))
+        for _i in 0..7 { parts.push(Node.Int(signed32(big(src, mut c, 4u64)?))) }
+        let start: u64 = c.at
         let _pages: Node = decode(src, mut c, depth + 1u64)?
-        return Node.Long(tag)
+        let raw: Vec<u8> = Vec.new<u8>()
+        for i in start..c.at { raw.push(src.byte(i)) }
+        parts.push(Node.Bin(move raw))
+        return Node.Long(move parts)
     }
+    if tag == DV_RDF_ID { return Node.RdfId(signed32(big(src, mut c, 4u64)?)) }
+    if tag == DV_RDF_ID_8 { return Node.RdfId((big(src, mut c, 8u64)?).to_i64()) }
+    if tag == DV_RDF { return rdf_literal(src, mut c, depth)? }
     if tag == DV_BLOB || tag == DV_BLOB_BIN || tag == DV_BLOB_WIDE {
         fail Stop.Bad("an inline long value is not supported".concat(""))
     }
     fail Stop.Bad("unknown type tag ".concat(std.text.show(tag)))
+}
+
+/// The flag bits of an RDF box.
+const RDF_OUTLINED: u8 = 1u8
+const RDF_COMPLETE: u8 = 2u8
+const RDF_HAS_LANG: u8 = 4u8
+const RDF_HAS_TYPE: u8 = 8u8
+const RDF_CHECKSUM: u8 = 16u8
+const RDF_LONG_ID: u8 = 32u8
+const RDF_SHORT_BODY: u8 = 64u8
+const RDF_EXTENDED: u8 = 128u8
+
+/// The datatype and language number that mean "none".
+const RDF_NONE: i64 = 257
+
+priv fn rdf_literal(src: std.bytes.Bytes, mut c: Cursor, depth: u64) -> Node fails { Stop } {
+    let flags: u8 = byte(src, mut c)?
+    let body: Node = Node.Nil
+    let kind: i64 = RDF_NONE
+    let language: i64 = RDF_NONE
+    let complete: bool = (flags & RDF_COMPLETE) != 0u8
+    let id_bytes: u64 = if (flags & RDF_LONG_ID) != 0u8 { 8u64 } else { 4u64 }
+    if (flags & RDF_EXTENDED) != 0u8 {
+        let both: u8 = RDF_HAS_LANG | RDF_HAS_TYPE
+        if (flags & both) == both {
+        } else if (flags & RDF_HAS_LANG) != 0u8 {
+            language = (big(src, mut c, 2u64)?).to_i64()
+        } else {
+            kind = (big(src, mut c, 2u64)?).to_i64()
+        }
+        let _id: u64 = big(src, mut c, id_bytes)?
+        if complete { body = decode(src, mut c, depth + 1u64)? }
+    } else {
+        if (flags & RDF_CHECKSUM) != 0u8 { fail Stop.Bad("an unsupported RDF value".concat("")) }
+        if (flags & RDF_SHORT_BODY) != 0u8 {
+            let n: u64 = byte(src, mut c)?.to_u64()
+            body = Node.Narrow(blob(src, mut c, n)?)
+        } else {
+            body = decode(src, mut c, depth + 1u64)?
+        }
+        if (flags & RDF_OUTLINED) != 0u8 { let _id: u64 = big(src, mut c, id_bytes)? }
+        if (flags & RDF_HAS_TYPE) != 0u8 { kind = (big(src, mut c, 2u64)?).to_i64() }
+        if (flags & RDF_HAS_LANG) != 0u8 { language = (big(src, mut c, 2u64)?).to_i64() }
+    }
+    let parts: Vec<Node> = Vec.new<Node>()
+    parts.push(move body)
+    parts.push(Node.Int(kind))
+    parts.push(Node.Int(language))
+    Node.Literal(move parts)
 }
 
 /// Numeric body: flags, count of integer digit pairs, then BCD digits.
