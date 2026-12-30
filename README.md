@@ -68,7 +68,18 @@ On the server, set `SSLServerPort`, `SSLCertificate` and `SSLPrivateKey` under
 |---|---|
 | `query`, `query_limited` | Run one statement; rows are collected, all or up to a limit |
 | `prepare`, `run`, `drop_statement` | Run one statement many times |
+| `execute_many` | Run one statement for many sets of parameters in one request, inside a transaction |
 | `begin`, `commit`, `rollback` | Transactions; isolation is repeatable read |
+
+## Values
+
+Long values (`LONG VARCHAR`, `LONG NVARCHAR`, `LONG VARBINARY`) are fetched
+whole, up to 64 MiB; a larger one arrives as `Value.Long`.
+
+An RDF literal with a language or a datatype arrives as `Value.Literal`; a
+plain one as `Value.Text`, and numbers and dates as themselves. In SQL over the
+quad store, select `__ro2sq(O)` and `id_to_iri(S)`: a raw column gives an IRI's
+number as `Value.Int`, and a stored literal's as `Value.RdfId`.
 
 ## Timeouts
 
@@ -99,9 +110,8 @@ The last two are refused over `.Plain` unless `allow_cleartext_password` is set.
 
 ## Limits
 
-- Long values too large to come inline arrive as `Value.Long` and cannot be read.
-- IRI values arrive as numbers; RDF boxed values are refused and close the
-  connection, so SPARQL results are not usable yet.
+- Geometry, XML and user-defined type values are not decoded; one closes the
+  connection.
 - A procedure that returns more than one result set gives an error, after it has
   run. Procedure return values and output parameters are not returned.
 - No cancel.

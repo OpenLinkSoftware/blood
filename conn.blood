@@ -4,6 +4,9 @@ namespace virtuoso;
 /// Rows the server sends before it waits for `FTCH`.
 const PREFETCH: u64 = 100u64
 
+/// The largest long value that is fetched.
+const MAX_LONG: i64 = 67_108_864
+
 pub const MAX_PARAMS: u64 = 1_000u64
 
 /// Whether the statement starts with `CREATE`, `ALTER` or `DROP`, past blanks
@@ -119,6 +122,11 @@ priv linear enum Link {
     Gone,
 }
 
+priv struct RdfName { priv language: bool, priv number: i64, priv name: str }
+
+/// A cell that needs another request to the server before it can be given out.
+priv struct Pending { priv row: u64, priv col: u64, priv node: Node }
+
 pub linear struct Conn {
     priv link: Link,
     priv poll: std.sys.Poller,
@@ -133,6 +141,8 @@ pub linear struct Conn {
     /// When the current call gives up, on the monotonic clock. 0 is never.
     priv deadline: u64,
     priv version: str,
+    /// Names of RDF datatypes and languages seen so far.
+    priv names: Vec<RdfName>,
 }
 
 pub fn Conn.server_version(c: Conn) -> str { c.version.clone() }
@@ -292,6 +302,7 @@ priv fn text_of(n: Node) -> str {
 priv fn value_of(n: Node) -> Value fails { Error } {
     match n {
         Node.Nil => Value.Null,
+        Node.RdfId(id) => Value.RdfId(id),
         Node.Int(i) => Value.Int(i),
         Node.Narrow(bs) => Value.Text(narrow_text(bs.view_of())),
         Node.Wide(bs) => Value.Text(narrow_text(bs.view_of())),
@@ -299,8 +310,24 @@ priv fn value_of(n: Node) -> Value fails { Error } {
         Node.Float(f) => Value.Float(f),
         Node.Decimal(t) => Value.Decimal(t.clone()),
         Node.Stamp(d) => Value.DateTime(d),
-        Node.Long(tag) => Value.Long(tag),
+        Node.Long(parts) => Value.Long(number(parts[0u64].clone()).to_u8()),
+        // Replaced once its datatype and language names are known.
+        Node.Literal(parts) => Value.Literal { text: literal_text(parts[0u64].clone())?, datatype: "".concat(""), language: "".concat("") },
         Node.Arr(_) => fail Error.Protocol("a row holds an array".concat("")),
+    }
+}
+
+/// The text of the value inside an RDF literal.
+priv fn literal_text(n: Node) -> str fails { Error } {
+    match n {
+        Node.Int(i) => std.text.show(i),
+        Node.Narrow(bs) => narrow_text(bs.view_of()),
+        Node.Wide(bs) => narrow_text(bs.view_of()),
+        Node.Float(f) => std.text.show(f),
+        Node.Decimal(t) => t.clone(),
+        Node.Stamp(d) => d.text(),
+        Node.Nil => "".concat(""),
+        _ => fail Error.Protocol("an RDF value of an unsupported kind".concat("")),
     }
 }
 
@@ -442,7 +469,7 @@ pub fn connect(cfg: Config) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.C
     let link: Link = open_link(move fd, mut poll, cfg, deadline)?
     let c: Conn = Conn {
         link: move link, poll: move poll, inbuf: std.bytes.Bytes.new(), next: 1, dead: false, manual: false, failed: false, isolation: 4,
-        text_mode: cfg.text_mode, timeout_ms: cfg.timeout_ms, deadline, version: "".concat(""),
+        text_mode: cfg.text_mode, timeout_ms: cfg.timeout_ms, deadline, version: "".concat(""), names: Vec.new<RdfName>(),
     }
     let failed: Option<Error> = try {
         handshake(mut c, cfg)?
@@ -538,7 +565,7 @@ priv fn fetch(mut c: Conn, id: str, n: i64) needs { std.sys.Net, std.sys.Poll, s
 
 /// EXEC: [id, sql or nil, cursor name, [parameters], nil, options], then
 /// collect rows, fetching batch after batch.
-priv fn execute(mut c: Conn, id: str, query: Option<str>, params: [Param], max_rows: u64) -> ResultSet needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+priv fn execute(mut c: Conn, id: str, query: Option<str>, params: [Param], max_rows: u64, move known: Vec<Column>) -> ResultSet needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     if c.failed { fail Error.Aborted }
     let n: i64 = take_number(mut c)
     let b = request(n, "EXEC", 6u64)
@@ -555,12 +582,14 @@ priv fn execute(mut c: Conn, id: str, query: Option<str>, params: [Param], max_r
     put_options(mut b, !c.manual, c.isolation)
     send(mut c, b)?
 
-    let out: ResultSet = ResultSet { columns: Vec.new<Column>(), rows: Vec.new<Vec<Value>>(), affected: Option<i64>.None, truncated: false }
+    // A prepared statement may not describe its columns again.
+    let out: ResultSet = ResultSet { columns: move known, rows: Vec.new<Vec<Value>>(), affected: Option<i64>.None, truncated: false }
     let in_batch: u64 = 0u64
     // A procedure may return several result sets; only one can be given back.
     let first_done: bool = false
     let extra: bool = false
     let procedure: bool = false
+    let pending: Vec<Pending> = Vec.new<Pending>()
     loop {
         let body: Node = item(answer(mut c, n)?, 0u64)?
         // A bare number ends the result; nil means another result follows.
@@ -601,7 +630,11 @@ priv fn execute(mut c: Conn, id: str, query: Option<str>, params: [Param], max_r
                     break
                 }
                 let row: Vec<Value> = Vec.new<Value>()
-                for i in 1u64..length(body) { row.push(value_of(item(body, i)?)?) }
+                for i in 1u64..length(body) {
+                    let cell: Node = item(body, i)?
+                    row.push(value_of(cell.clone())?)
+                    if cell is .Long(_) || cell is .Literal(_) { pending.push(Pending { row: out.rows.len(), col: i - 1u64, node: cell }) }
+                }
                 out.rows.push(move row)
             }
             in_batch += 1u64
@@ -612,7 +645,152 @@ priv fn execute(mut c: Conn, id: str, query: Option<str>, params: [Param], max_r
         }
     }
     if extra { fail Error.Usage("the statement returned more than one result set".concat("")) }
+    // Only now is the reply read to its end and other requests can be made.
+    for i in 0u64..pending.len() {
+        let row: u64 = pending[i].row
+        let col: u64 = pending[i].col
+        let node: Node = pending[i].node.clone()
+        let binary: bool = col < out.columns.len() && out.columns[col].type_tag == DV_BLOB_BIN.to_i64()
+        let value: Value = match node {
+            Node.Long(parts) => long_value(mut c, parts.view_of(), binary)?,
+            Node.Literal(parts) => {
+                let datatype: str = rdf_name(mut c, false, number(parts[1u64].clone()))?
+                let language: str = rdf_name(mut c, true, number(parts[2u64].clone()))?
+                let text: str = literal_text(parts[0u64].clone())?
+                if datatype.len() == 0u64 && language.len() == 0u64 { Value.Text(text.clone()) } else { Value.Literal { text, datatype, language } }
+            },
+            _ => Value.Null,
+        }
+        out.rows[row][col] = value
+    }
     out
+}
+
+/// Fetch a long value, in as many pieces as the server sends.
+priv fn long_value(mut c: Conn, parts: [Node], binary: bool) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let tag: u8 = number(parts[0u64].clone()).to_u8()
+    let wide: bool = tag == DV_BLOB_WIDE_HANDLE
+    let units: i64 = number(parts[3u64].clone())
+    if units > MAX_LONG { return Value.Long(tag) }
+    // A wide value's length counts characters; the data comes as UTF-8.
+    let want: i64 = if wide { units * 4 } else { units }
+    let pages: Vec<u8> = match parts[8u64].clone() { Node.Bin(bs) => bs.clone(), _ => fail Error.Protocol("a bad long value handle".concat("")) }
+    let data = std.bytes.Bytes.new()
+    let page: i64 = number(parts[2u64].clone())
+    let position: i64 = 0
+    let more: bool = units > 0
+    while more {
+        let n: i64 = take_number(mut c)
+        let b = request(n, "GETDA", 9u64)
+        put_int(mut b, page)
+        put_int(mut b, want - data.len().to_i64())
+        put_int(mut b, position)
+        put_int(mut b, number(parts[4u64].clone()))
+        put_int(mut b, number(parts[5u64].clone()))
+        put_int(mut b, number(parts[6u64].clone()))
+        b.push_bytes(pages.view_of())
+        put_int(mut b, if wide { 1 } else { 0 })
+        put_int(mut b, number(parts[7u64].clone()))
+        send(mut c, b)?
+        let body: Node = item(answer(mut c, n)?, 0u64)?
+        if length(body.clone()) > 0u64 && number(item(body.clone(), 0u64)?) == QA_ERROR { fail server_error(body)? }
+        let before: u64 = data.len()
+        for i in 0u64..length(body.clone()) {
+            match item(body.clone(), i)? {
+                Node.Narrow(bs) => data.push_bytes(bs.view_of()),
+                Node.Wide(bs) => data.push_bytes(bs.view_of()),
+                // Where the next piece starts.
+                Node.Arr(next) => {
+                    if next.len() > 2u64 {
+                        page = number(next[1u64].clone())
+                        position = number(next[2u64].clone())
+                    }
+                },
+                _ => (),
+            }
+        }
+        more = data.len() > before && data.len().to_i64() < want && page != 0
+    }
+    if binary {
+        let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+        for i in 0u64..data.len() { out.push(data.byte(i)) }
+        Value.Bytes(move out)
+    } else {
+        Value.Text(narrow_text(data.view_of()))
+    }
+}
+
+/// The IRI of an RDF datatype, or a language tag, by its number.
+priv fn rdf_name(mut c: Conn, language: bool, wanted: i64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if wanted == RDF_NONE { return "".concat("") }
+    for i in 0u64..c.names.len() {
+        if c.names[i].language == language && c.names[i].number == wanted { return c.names[i].name.clone() }
+    }
+    let query: str = (if language {
+        "SELECT RL_ID FROM DB.DBA.RDF_LANGUAGE WHERE RL_TWOBYTE = ?"
+    } else {
+        "SELECT RDT_QNAME FROM DB.DBA.RDF_DATATYPE WHERE RDT_TWOBYTE = ?"
+    }).concat("")
+    let id: str = "n".concat(std.text.show(c.next))
+    let params: [Param; 1] = [Param.Int(wanted)]
+    let found: ResultSet = execute(mut c, id, Option<str>.Some { value: query }, params, 0u64, Vec.new<Column>())?
+    free_statement(mut c, id)?
+    let name: str = "".concat("")
+    if found.rows.len() > 0u64 {
+        match found.rows[0u64][0u64] {
+            Value.Text(t) => name = t.clone(),
+            _ => (),
+        }
+    }
+    c.names.push(RdfName { language, number: wanted, name: name.clone() })
+    name
+}
+
+/// Run one statement once for each set of parameters, in one request, and give
+/// the number of rows affected in all. Needs an open transaction: without one
+/// a failing run would leave the others done.
+pub fn Conn.execute_many(mut c: Conn, query: str, sets: [Vec<Param>]) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if !c.manual { fail Error.Usage("execute_many needs an open transaction".concat("")) }
+    for i in 0u64..sets.len() { check_params(query, sets[i].len())? }
+    check_schema_change(c.manual, query)?
+    if c.failed { fail Error.Aborted }
+    if sets.len() == 0u64 { return 0 }
+    arm(mut c)
+    let n: i64 = take_number(mut c)
+    let id: str = "m".concat(std.text.show(n))
+    let b = request(n, "EXEC", 6u64)
+    put_narrow(mut b, id)
+    put_sql(mut b, query, c.text_mode)
+    put_narrow(mut b, id)
+    put_array(mut b, sets.len())
+    for i in 0u64..sets.len() {
+        put_array(mut b, sets[i].len())
+        for j in 0u64..sets[i].len() { put_param(mut b, sets[i][j], c.text_mode) }
+    }
+    put_nil(mut b)
+    put_options(mut b, false, c.isolation)
+    send(mut c, b)?
+    let problem: Option<Error> = Option<Error>.None
+    let total: Option<i64> = Option<i64>.None
+    // A bare number marks each run; the total or an error ends the request.
+    while problem is .None && total is .None {
+        let body: Node = item(answer(mut c, n)?, 0u64)?
+        if body is .Arr(_) {
+            let kind: i64 = number(item(body, 0u64)?)
+            if kind == QA_ERROR {
+                c.failed = true
+                problem = Option<Error>.Some { value: server_error(body)? }
+            } else if kind == QA_ROWS_AFFECTED {
+                total = Option<i64>.Some { value: number(item(body, 1u64)?) }
+            }
+        }
+    }
+    if !c.dead {
+        arm(mut c)
+        free_statement(mut c, id)?
+    }
+    if problem is .Some(why) { fail why.clone() }
+    total ?? 0
 }
 
 /// Run one statement and collect at most `max_rows` rows (0 is no limit).
@@ -622,7 +800,7 @@ pub fn Conn.query_limited(mut c: Conn, query: str, params: [Param], max_rows: u6
     arm(mut c)
     let id: str = "q".concat(std.text.show(c.next))
     let got: Result<ResultSet, Error> = try {
-        .Ok(execute(mut c, id, Option<str>.Some { value: query.clone() }, params, max_rows)?)
+        .Ok(execute(mut c, id, Option<str>.Some { value: query.clone() }, params, max_rows, Vec.new<Column>())?)
     } catch { e => .Err(e) }
     // The server keeps a statement until told otherwise, also one that failed.
     if !c.dead {
@@ -669,8 +847,7 @@ pub fn Conn.prepare(mut c: Conn, query: str) -> Statement needs { std.sys.Net, s
 pub fn Conn.run(mut c: Conn, st: Statement, params: [Param]) -> ResultSet needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     check_params("", params.len())?
     arm(mut c)
-    let out: ResultSet = execute(mut c, st.id, Option<str>.None, params, 0u64)?
-    if out.columns.len() == 0u64 { out.columns = st.columns.clone() }
+    let out: ResultSet = execute(mut c, st.id, Option<str>.None, params, 0u64, st.columns.clone())?
     out
 }
 

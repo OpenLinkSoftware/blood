@@ -40,7 +40,13 @@ pub enum Value {
     Text(str),
     Bytes(Vec<u8>),
     DateTime(DateTime),
-    /// A long value (`LONG VARCHAR` and kin), not fetched yet. Holds the type tag.
+    /// An RDF literal that carries a datatype or a language. Either is empty
+    /// when the literal has none.
+    Literal { text: str, datatype: str, language: str },
+    /// The number of a stored RDF literal, which the server sends for a raw
+    /// quad column. Select `__ro2sq(column)` to get the literal.
+    RdfId(i64),
+    /// A long value too large to fetch. Holds the type tag.
     Long(u8),
 }
 

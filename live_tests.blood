@@ -271,6 +271,100 @@ priv fn procedures() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.R
     }
 }
 
+priv fn size_of(v: Value) -> u64 {
+    match v { Value.Text(t) => t.len(), Value.Bytes(b) => b.len(), _ => 0u64 }
+}
+
+/// Long values of each kind, read back whole.
+priv fn long_values() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+    if config(30000u64, TextMode.Unicode) is .Some(cfg) {
+        let c: Conn = connect(cfg)?
+        defer c.close()
+        drop_table(mut c, "DB.DBA.blood_long")
+        let _ = c.query("CREATE TABLE DB.DBA.blood_long (id INTEGER PRIMARY KEY, a LONG VARCHAR, w LONG NVARCHAR, b LONG VARBINARY, tail INTEGER)", [])?
+        let narrow: str = "".concat("")
+        for _i in 0..50000 { narrow = narrow.concat("abcdefghijklmnopqrst") }
+        let wide: str = "".concat("")
+        for _i in 0..20000 { wide = wide.concat("é日🩸-") }
+        let bytes: Vec<u8> = Vec.new<u8>()
+        for i in 0u64..300000u64 { bytes.push((i % 251u64).to_u8()) }
+        let _ = c.query("INSERT INTO DB.DBA.blood_long VALUES (1, ?, ?, ?, 7)", [Param.Text(narrow.clone()), Param.Text(wide.clone()), Param.Bytes(bytes.clone())])?
+        let _ = c.query("INSERT INTO DB.DBA.blood_long VALUES (2, '', NULL, NULL, 8)", [])?
+        let r: ResultSet = c.query("SELECT a, w, b, tail FROM DB.DBA.blood_long ORDER BY id", [])?
+        let _a = dbg("sizes ".concat(std.text.show(size_of(r.rows[0u64][0u64].clone()))).concat(" ").concat(std.text.show(size_of(r.rows[0u64][1u64].clone()))).concat(" ").concat(std.text.show(size_of(r.rows[0u64][2u64].clone()))))
+        assert r.rows[0u64][0u64] == Value.Text(narrow.clone())
+        assert r.rows[0u64][1u64] == Value.Text(wide.clone())
+        assert r.rows[0u64][2u64] == Value.Bytes(bytes.clone())
+        assert r.rows[0u64][3u64] == Value.Int(7) && r.rows[1u64][3u64] == Value.Int(8)
+        assert r.rows[1u64][0u64] == Value.Text("".concat("")) && r.rows[1u64][1u64] == Value.Null
+        // A prepared statement reads them too.
+        let st: Statement = c.prepare("SELECT b FROM DB.DBA.blood_long WHERE id = ?")?
+        let again: ResultSet = c.run(st, [Param.Int(1)])?
+        assert again.rows[0u64][0u64] == Value.Bytes(bytes.clone())
+        c.drop_statement(move st)?
+        assert first(c.query("SELECT 1", [])?) == Value.Int(1)
+    }
+}
+
+/// SPARQL results, and RDF values read with SQL.
+priv fn rdf_values() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+    if config(30000u64, TextMode.Unicode) is .Some(cfg) {
+        let c: Conn = connect(cfg)?
+        defer c.close()
+        let _ = c.query("SPARQL CLEAR GRAPH <urn:blood:test>", [])?
+        let _ = c.query("SPARQL PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> INSERT INTO <urn:blood:test> { <urn:blood:s> <urn:p1> 'plain' ; <urn:p2> 'bonjour'@fr ; <urn:p3> 'v'^^<urn:blood:type> ; <urn:p4> 42 ; <urn:p5> <urn:blood:o> ; <urn:p6> '2026-12-30'^^xsd:date ; <urn:p7> 'a much longer literal, long enough that it is stored apart from the index'@en }", [])?
+        let r: ResultSet = c.query("SPARQL SELECT ?s ?p ?o FROM <urn:blood:test> WHERE { ?s ?p ?o } ORDER BY ?p", [])?
+        for i in 0u64..r.rows.len() { let _o = dbg(r.rows[i][2u64].clone()) }
+        assert r.rows.len() == 7u64
+        assert r.rows[0u64][0u64] == Value.Text("urn:blood:s".concat(""))
+        assert r.rows[0u64][2u64] == Value.Text("plain".concat(""))
+        assert r.rows[1u64][2u64] == Value.Literal { text: "bonjour".concat(""), datatype: "".concat(""), language: "fr".concat("") }
+        assert r.rows[2u64][2u64] == Value.Literal { text: "v".concat(""), datatype: "urn:blood:type".concat(""), language: "".concat("") }
+        assert r.rows[3u64][2u64] == Value.Int(42)
+        let raw: ResultSet = c.query("SELECT O, id_to_iri(S) FROM DB.DBA.RDF_QUAD WHERE G = iri_to_id('urn:blood:test')", [])?
+        for i in 0u64..raw.rows.len() { let _o = dbg(raw.rows[i][0u64].clone()) }
+        assert raw.rows.len() == 7u64
+        let whole: ResultSet = c.query("SELECT __ro2sq(O) FROM DB.DBA.RDF_QUAD WHERE G = iri_to_id('urn:blood:test')", [])?
+        for i in 0u64..whole.rows.len() {
+            let _w = dbg(whole.rows[i][0u64].clone())
+            assert !(whole.rows[i][0u64] is Value.RdfId(_))
+        }
+        let _ = c.query("SPARQL CLEAR GRAPH <urn:blood:test>", [])?
+        assert first(c.query("SELECT 1", [])?) == Value.Int(1)
+    }
+}
+
+/// One request that runs a statement many times.
+priv fn many_runs() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+    if config(30000u64, TextMode.Unicode) is .Some(cfg) {
+        let c: Conn = connect(cfg)?
+        defer c.close()
+        drop_table(mut c, "DB.DBA.blood_m")
+        let _ = c.query("CREATE TABLE DB.DBA.blood_m (n INTEGER PRIMARY KEY, s NVARCHAR(20))", [])?
+        let sets: Vec<Vec<Param>> = Vec.new<Vec<Param>>()
+        for i: i64 in 0..500 { sets.push([Param.Int(i), text("é")]) }
+        let insert: str = "INSERT INTO DB.DBA.blood_m VALUES (?, ?)".concat("")
+        assert try { let _ = c.execute_many(insert, sets.view_of())?; false } catch { e => e is Error.Usage(_) }
+        c.begin()?
+        assert c.execute_many(insert, sets.view_of())? == 500
+        // A change that matches no row, one, and several.
+        let ranges: Vec<Vec<Param>> = Vec.new<Vec<Param>>()
+        for low: i64 in [1000i64, 499, 497] { ranges.push([Param.Int(low)]) }
+        assert c.execute_many("UPDATE DB.DBA.blood_m SET s = s WHERE n >= ?", ranges.view_of())? == 4
+        c.commit()?
+        assert first(c.query("SELECT count(*) FROM DB.DBA.blood_m WHERE s = ?", [text("é")])?) == Value.Int(500)
+        // A clash part way through fails the request and the transaction.
+        let clash: Vec<Vec<Param>> = Vec.new<Vec<Param>>()
+        clash.push([Param.Int(1000), text("a")])
+        clash.push([Param.Int(1), text("b")])
+        clash.push([Param.Int(1001), text("c")])
+        c.begin()?
+        assert try { let _ = c.execute_many(insert, clash.view_of())?; false } catch { e => code_of(e) == "SR175" }
+        assert try { c.commit()?; false } catch { e => e is Error.Aborted }
+        assert first(c.query("SELECT count(*) FROM DB.DBA.blood_m", [])?) == Value.Int(500)
+    }
+}
+
 priv fn mode_outcome(cfg: Config) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } {
     try {
         let c: Conn = connect(cfg)?
@@ -298,6 +392,9 @@ test "live: suite" {
             host_names()?
             whole_call_timeout()?
             procedures()?
+            long_values()?
+            rdf_values()?
+            many_runs()?
         } catch { e => { let _e = dbg(e)
             assert false } }
     }
