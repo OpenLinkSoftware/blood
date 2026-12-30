@@ -121,3 +121,15 @@ test "schema changes are recognised past comments, and only inside a transaction
     check_schema_change(false, "DROP TABLE t")?
     assert try { check_schema_change(true, "DROP TABLE t")?; false } catch { e => e is Error.Usage(_) }
 }
+
+test "the scrambled password matches an independent computation" {
+    let short: [u8; 4] = [0u8, 251u8, 80u8, 197u8]
+    let got: Vec<u8> = scramble_password("dba", "dba")
+    assert got.len() == 4u64
+    for i in 0u64..4u64 { assert got[i] == short[i] }
+    // Longer than one digest, so the key stream repeats.
+    let long: [u8; 34] = [0u8, 85u8, 74u8, 186u8, 67u8, 23u8, 63u8, 74u8, 201u8, 111u8, 245u8, 118u8, 232u8, 232u8, 31u8, 170u8, 154u8, 80u8, 74u8, 162u8, 68u8, 24u8, 54u8, 15u8, 207u8, 39u8, 224u8, 55u8, 255u8, 242u8, 15u8, 160u8, 155u8, 64u8]
+    let other: Vec<u8> = scramble_password("demo", "a longer password than the digest")
+    assert other.len() == 34u64
+    for i in 0u64..34u64 { assert other[i] == long[i] }
+}

@@ -70,6 +70,18 @@ On the server, set `SSLServerPort`, `SSLCertificate` and `SSLPrivateKey` under
 | `prepare`, `run`, `drop_statement` | Run one statement many times |
 | `begin`, `commit`, `rollback` | Transactions; isolation is repeatable read |
 
+## Passwords
+
+The server says which form it wants, and the client sends that one.
+
+| `virtuoso.ini`, `[Client]` `SQL_ENCRYPTION_ON_PASSWORD` | What is sent |
+|---|---|
+| 2, or not set | An MD5 digest of the session name, user and password |
+| 1 | The password scrambled; anyone who knows the user name can reverse it |
+| 0 | The password as it is |
+
+The last two are refused over `.Plain` unless `allow_cleartext_password` is set.
+
 ## Things Virtuoso does that you should know
 
 - **No savepoints**, so no nested transactions.
@@ -87,7 +99,6 @@ On the server, set `SSLServerPort`, `SSLCertificate` and `SSLPrivateKey` under
   connection, so SPARQL results are not usable yet.
 - One result set per statement; no cancel.
 - `timeout_ms` bounds each wait for the server, not a whole call.
-- A server that asks for a scrambled password is not supported.
 
 ## Test
 
@@ -99,6 +110,9 @@ The live test runs when a port is given. **Use a disposable database**: it logs
 in as `dba`, and creates and drops `DB.DBA.blood_*` tables.
 
     VIRT_TEST_PORT=12111 VIRT_TEST_PASSWORD=... blood test .
+
+The password test needs `VIRT_TEST_PASSWORD_PORT`: a server with
+`SQL_ENCRYPTION_ON_PASSWORD` set to 0 or 1.
 
 The TLS test also needs `VIRT_TEST_TLS_PORT`, `VIRT_TEST_CA_PEM` and
 `VIRT_TEST_OTHER_CA_PEM` (a CA that did not sign the server's certificate).

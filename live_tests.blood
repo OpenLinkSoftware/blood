@@ -206,6 +206,14 @@ priv fn big_long_value() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.s
     }
 }
 
+priv fn mode_outcome(cfg: Config) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    try {
+        let c: Conn = connect(cfg)?
+        c.close()
+        "connected".concat("")
+    } catch { e => std.text.show(e) }
+}
+
 /// One test, so the live cases run one after another: in parallel their table
 /// creation and drops deadlock each other.
 test "live: suite" {
@@ -224,5 +232,28 @@ test "live: suite" {
             big_long_value()?
         } catch { e => { let _e = dbg(e)
             assert false } }
+    }
+}
+
+/// Against a server whose `virtuoso.ini` has `SQL_ENCRYPTION_ON_PASSWORD` set
+/// to 1 (as is) or 2 (scrambled) under `[Client]`. Runs only when
+/// VIRT_TEST_PASSWORD_PORT names its port.
+test "live: a server that asks for a readable password" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Snapshot, tls.Disabled } {
+        let port: str = std.sys.Env.var_non_empty("VIRT_TEST_PASSWORD_PORT") ?? "".concat("")
+        if port.len() > 0u64 {
+            let number: u64 = try { std.num.parse_u64(port)? } catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            let cfg: Config = Config { host: "localhost".concat(""), port: number.to_u16(), user: "dba".concat(""), password: std.sys.Env.var_non_empty("VIRT_TEST_PASSWORD") ?? "".concat(""), security: .Plain }
+            // Not sent over plain TCP unless allowed.
+            assert std.text.contains(dbg(mode_outcome(cfg.clone())), "readable password")
+            let allowed: Config = cfg.clone()
+            allowed.allow_cleartext_password = true
+            assert dbg(mode_outcome(allowed.clone())) == "connected"
+            allowed.password = "certainly-wrong".concat("")
+            assert dbg(mode_outcome(allowed)) != "connected"
+        }
     }
 }
