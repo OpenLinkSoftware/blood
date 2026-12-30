@@ -34,32 +34,61 @@ priv fn cell(v: virtuoso.Value) -> str {
     }
 }
 
-pub fn main() fails { virtuoso.Error, std.sys.IoError } {
+priv fn explain(e: virtuoso.Error, port: str) -> str {
+    match e {
+        virtuoso.Error.Login => "The server on port ".concat(port).concat(" refused the user name or password."),
+        virtuoso.Error.Server { message, .. } => message.clone(),
+        virtuoso.Error.Timeout => "The server took too long to answer.".concat(""),
+        virtuoso.Error.Io(why) => "Cannot talk to the server on port ".concat(port).concat(": ").concat(why),
+        virtuoso.Error.Usage(why) => why.clone(),
+        other => std.text.show(other),
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { virtuoso.Error } {
+    try { std.sys.Stdio.write_out(text)? } catch { e => fail virtuoso.Error.Io(std.text.show(e)) }
+}
+
+priv fn run(port_text: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { virtuoso.Error } {
+    let port: u64 = try { std.num.parse_u64(port_text)? } catch {
+        std.Malformed { .. } => fail virtuoso.Error.Usage("VIRTUOSO_PORT is not a number".concat("")),
+        std.Overflow { .. } => fail virtuoso.Error.Usage("VIRTUOSO_PORT is not a number".concat("")),
+    }
+    let query: str = std.sys.Env.arg(0u64) ?? SPIKE_LEE_FILMS.concat("")
+
+    let c = virtuoso.connect(virtuoso.Config {
+        host: "localhost".concat(""), port: port.to_u16(),
+        user: std.sys.Env.var_non_empty("VIRTUOSO_USER") ?? "dba".concat(""),
+        password: std.sys.Env.var_non_empty("VIRTUOSO_PASSWORD") ?? "dba".concat(""),
+        security: .Plain, timeout_ms: 60000u64,
+    })?
+    defer c.close()
+
+    let found = c.query(query, [])?
+    for i in 0u64..found.rows.len() {
+        let line: str = "".concat("")
+        for j in 0u64..found.rows[i].len() {
+            if j > 0u64 { line = line.concat("\t") }
+            line = line.concat(cell(found.rows[i][j]))
+        }
+        say(line.concat("\n"))?
+    }
+    say("\n${found.rows.len()} rows, through the Blood client from Virtuoso ${c.server_version()}\n")?
+}
+
+/// Exits with 2 when the login is refused and 1 for any other failure.
+pub fn main() -> u8 {
     provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, tls.Disabled } {
-        let port_text: str = std.sys.Env.var_non_empty("VIRTUOSO_PORT") ?? "1111".concat("")
-        let port: u64 = try { std.num.parse_u64(port_text)? } catch {
-            std.Malformed { .. } => fail virtuoso.Error.Usage("VIRTUOSO_PORT is not a number".concat("")),
-            std.Overflow { .. } => fail virtuoso.Error.Usage("VIRTUOSO_PORT is not a number".concat("")),
+        let port: str = std.sys.Env.var_non_empty("VIRTUOSO_PORT") ?? "1111".concat("")
+        try {
+            run(port)?
+            0u8
+        } catch {
+            e => {
+                let line: str = explain(e, port).concat("\n")
+                let _ = (try std.sys.Stdio.write_err_bytes(line)).ok()
+                if e is virtuoso.Error.Login { 2u8 } else { 1u8 }
+            },
         }
-        let query: str = std.sys.Env.arg(0u64) ?? SPIKE_LEE_FILMS.concat("")
-
-        let c = virtuoso.connect(virtuoso.Config {
-            host: "localhost".concat(""), port: port.to_u16(),
-            user: std.sys.Env.var_non_empty("VIRTUOSO_USER") ?? "dba".concat(""),
-            password: std.sys.Env.var_non_empty("VIRTUOSO_PASSWORD") ?? "dba".concat(""),
-            security: .Plain, timeout_ms: 60000u64,
-        })?
-        defer c.close()
-
-        let found = c.query(query, [])?
-        for i in 0u64..found.rows.len() {
-            let line: str = "".concat("")
-            for j in 0u64..found.rows[i].len() {
-                if j > 0u64 { line = line.concat("\t") }
-                line = line.concat(cell(found.rows[i][j]))
-            }
-            std.sys.Stdio.write_out(line.concat("\n"))?
-        }
-        std.sys.Stdio.write_out("\n${found.rows.len()} rows, through the Blood client from Virtuoso ${c.server_version()}\n")?
     }
 }
