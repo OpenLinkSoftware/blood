@@ -73,13 +73,6 @@ On the server, set `SSLServerPort`, `SSLCertificate` and `SSLPrivateKey` under
 
 ## Things Virtuoso does that you should know
 
-- **Text and column types.** With the default `TextMode.Unicode`, use `NVARCHAR`
-  and `N'…'` literals. Text beyond Latin-1 sent to `VARCHAR` is lost with no
-  error. `TextMode.Utf8Bytes` round-trips `VARCHAR` but corrupts `NVARCHAR`.
-- **A duplicate key kills the whole transaction**, and the server can then
-  report a successful `commit` of nothing. So after any server error in a
-  transaction this client allows only `rollback`; other calls fail with
-  `Aborted`.
 - **No savepoints**, so no nested transactions.
 - **A schema change commits the open transaction.** So `CREATE`, `ALTER` and
   `DROP` are refused between `begin` and `commit`. (Only `CREATE` was tested on
