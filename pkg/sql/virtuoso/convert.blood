@@ -55,8 +55,9 @@ priv fn to_val(v: virtuoso.Value) -> sql.Val fails { sql.Error } {
         virtuoso.Value.Literal { text, .. } => sql.Val.Text(text.clone()),
         virtuoso.Value.Bytes(b) => sql.Val.Bytes(b.clone()),
         virtuoso.Value.DateTime(d) => sql.Val.Text(d.text()),
-        // A number in place of a literal, or a value too large to fetch.
-        virtuoso.Value.RdfId(_) | virtuoso.Value.Long(_) => fail sql.Error.Decode,
+        // `sql.Val` has no lists or objects; the others have no text to give.
+        virtuoso.Value.List(_) | virtuoso.Value.Object { .. } | virtuoso.Value.Reference
+            | virtuoso.Value.RdfId(_) | virtuoso.Value.IriId(_) | virtuoso.Value.Long(_) => fail sql.Error.Decode,
     }
 }
 

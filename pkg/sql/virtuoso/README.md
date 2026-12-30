@@ -38,7 +38,7 @@ statement cache.
 | Batches | Run one at a time; outside a transaction, earlier writes stay |
 | Table column types | `bool` is `SMALLINT`, `str` is `NVARCHAR`, bytes are `VARBINARY` |
 | RDF literals | Read as their text; the language and datatype are dropped |
-| Unsupported values | `sql.Ext`, raw stored-literal ids and long values over 64 MiB |
+| Unsupported values | `sql.Ext`, vectors, user-defined types and long values over 64 MiB |
 
 ## Test
 
