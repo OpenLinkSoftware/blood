@@ -6,7 +6,7 @@ Package {
     caps: [.Clock, .Fs, .Net, .Random]
     test_caps: [.Clock, .Env, .Net, .Random]
     deps: [
-        Dep { name: "tls", caps: [.Fs], source: .Blood },
-        Dep { name: "tls.io", caps: [.Fs, .Net], source: .Blood },
+        Dep { name: "tls", caps: [.Fs] },
+        Dep { name: "tls.io", caps: [.Fs, .Net] },
     ]
 }

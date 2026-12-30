@@ -1,0 +1,70 @@
+/// TLS through `tls.awslc` against a running server. Nothing happens unless
+/// VIRT_TEST_TLS_PORT is set; also needs VIRT_TEST_PASSWORD, VIRT_TEST_CA_PEM
+/// and VIRT_TEST_OTHER_CA_PEM.
+namespace virtuoso_awslc
+
+priv fn env(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name) ?? "".concat("")
+}
+
+priv fn settings(ca: str, name: str) -> virtuoso.Config needs { std.sys.Env } {
+    let text: str = env("VIRT_TEST_TLS_PORT")
+    let number: u64 = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    virtuoso.Config {
+        host: "localhost".concat(""), port: number.to_u16(), user: "dba".concat(""), password: env("VIRT_TEST_PASSWORD"),
+        security: virtuoso.Security.Tls { ca_pem: ca.concat(""), server_name: name.concat("") }, timeout_ms: 8000u64,
+    }
+}
+
+priv fn outcome(cfg: virtuoso.Config) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    try {
+        let c: virtuoso.Conn = virtuoso.connect(cfg)?
+        c.close()
+        "connected".concat("")
+    } catch { e => std.text.show(e) }
+}
+
+priv fn traffic() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, tls.Tls, std.test.Asserts } fails { virtuoso.Error } {
+    let c: virtuoso.Conn = virtuoso.connect(settings(env("VIRT_TEST_CA_PEM"), ""))?
+    defer c.close()
+    let big: str = "".concat("")
+    for _i in 0..10000 { big = big.concat("abcdefghijklmnopqrst") }
+    for round: i64 in 0..5 {
+        let back: virtuoso.ResultSet = c.query("SELECT ?, length(?), ?", [virtuoso.Param.Text(big.clone()), virtuoso.Param.Text(big.clone()), virtuoso.Param.Int(round)])?
+        assert back.rows[0u64][1u64] == virtuoso.Value.Int(200000)
+        assert back.rows[0u64][2u64] == virtuoso.Value.Int(round)
+        assert match back.rows[0u64][0u64] { virtuoso.Value.Text(t) => t == big, _ => false }
+    }
+    let many: virtuoso.ResultSet = c.query("SELECT TOP 1500 KEY_ID FROM DB.DBA.SYS_KEYS, DB.DBA.SYS_COLS", [])?
+    assert many.rows.len() == 1500u64
+    c.begin()?
+    c.rollback()?
+}
+
+priv fn pooled() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let name: str = "héllo 日本".concat("")
+    assert sql"SELECT $name".scalar<str>()? == name
+    assert sql.tx_write(|mut t: sql.Tx| -> i64 { t.scalar<i64>(sql"SELECT 7")? })? == 7
+}
+
+test "live: tls over aws-lc" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Snapshot, tls.awslc.Sys, tls.awslc.Live } {
+        if env("VIRT_TEST_TLS_PORT").len() > 0u64 {
+            let _start = dbg("aws-lc run".concat(""))
+            try { traffic()? } catch { e => { let _x = dbg(e)
+                    assert false } }
+            let ca: str = env("VIRT_TEST_CA_PEM")
+            let wrong_ca: str = dbg(outcome(settings(env("VIRT_TEST_OTHER_CA_PEM"), "")))
+            assert std.text.contains(wrong_ca, "Error.Cert")
+            let wrong_name: str = dbg(outcome(settings(ca, "db.example.com")))
+            assert std.text.contains(wrong_name, "Error.Cert")
+            try {
+                provide { sql.virtuoso.Open(sql.virtuoso.PoolConfig { server: settings(ca, "") }) } { pooled()? }
+            } catch { e => { let _y = dbg(e)
+                    assert false } }
+        }
+    }
+}

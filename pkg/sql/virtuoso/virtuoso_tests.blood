@@ -1,0 +1,350 @@
+/// Placeholder tests run without a server. The live test does nothing unless
+/// VIRT_TEST_PORT is set; use a disposable database, as it logs in as `dba` and
+/// creates and drops `DB.DBA.sqlv_*` tables.
+namespace sql.virtuoso
+
+priv fn bound(query: str, params: [sql.Val]) -> str fails { sql.Error } {
+    let (text, list) = bind(query, params)?
+    let out: str = text.concat(" |")
+    for i in 0u64..list.len() {
+        match list[i] {
+            virtuoso.Param.Int(n) => out = out.concat(" ").concat(std.text.show(n)),
+            _ => out = out.concat(" other"),
+        }
+    }
+    out
+}
+
+test "numbered placeholders are rewritten in order of use" {
+    assert bound("SELECT ?, ?", [sql.int(1), sql.int(2)])? == "SELECT ?, ? | 1 2"
+    assert bound("SELECT ?2, ?1, ?2", [sql.int(1), sql.int(2)])? == "SELECT ?, ?, ? | 2 1 2"
+    // A mark inside a string, a name or a comment is not a placeholder.
+    assert bound("SELECT '?1', \"?2\", 'it\\'s ?' -- ?3\n, ?1", [sql.int(7)])? == "SELECT '?1', \"?2\", 'it\\'s ?' -- ?3\n, ? | 7"
+    assert try { let _ = bound("SELECT ?3", [sql.int(1)])?; false } catch { e => e is sql.Error.Usage }
+}
+
+test "server codes decide the kind of violation" {
+    assert map_error(virtuoso.Error.Server { state: "23000".concat(""), code: "SR175".concat(""), message: "".concat("") }) is sql.Error.UniqueViolation
+    assert map_error(virtuoso.Error.Server { state: "S1000".concat(""), code: "SR306".concat(""), message: "".concat("") }) is sql.Error.ForeignKeyViolation
+    assert map_error(virtuoso.Error.Server { state: "40001".concat(""), code: "SR172".concat(""), message: "".concat("") }) is sql.Error.Busy
+    assert map_error(virtuoso.Error.Aborted) is sql.Error.Transaction
+}
+
+@derive(sql.Row)
+priv struct Item { id: i64, name: str, note: Option<str> }
+
+@derive(sql.Table)
+@sql.Table(name: "sqlv_user")
+priv struct User { id: i64, name: str }
+
+priv fn settings(max_size: u64, cache: u64) -> Option<PoolConfig> needs { std.sys.Env } {
+    let port: str = std.sys.Env.var_non_empty("VIRT_TEST_PORT") ?? "".concat("")
+    if port.len() == 0u64 { return Option<PoolConfig>.None }
+    let number: u64 = try { std.num.parse_u64(port)? } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    let password: str = std.sys.Env.var_non_empty("VIRT_TEST_PASSWORD") ?? "".concat("")
+    Option<PoolConfig>.Some { value: PoolConfig {
+        server: virtuoso.Config { host: "localhost".concat(""), port: number.to_u16(), user: "dba".concat(""), password, security: .Plain },
+        max_size,
+        acquire_timeout_ms: 1_000u64,
+        stmt_cache: .Lru { cap: cache },
+    } }
+}
+
+priv fn ignore_drop(table: str) needs { sql.Db } {
+    try { sql.exec_script("DROP TABLE ".concat(table))? } catch { _e => () }
+}
+
+priv fn queries() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    // The child refers to the item table, so it goes first.
+    ignore_drop("sqlv_child")
+    ignore_drop("sqlv_item")
+    sql.exec_script("CREATE TABLE sqlv_item (id INTEGER PRIMARY KEY, name NVARCHAR(100), note NVARCHAR(100)); INSERT INTO sqlv_item VALUES (1, N'one; still one', NULL)")?
+    let name: str = "héllo 日本 🩸".concat("")
+    assert sql"INSERT INTO sqlv_item VALUES (${2i64}, $name, ${"x"})".exec()? == 1
+    let two: Item = sql"SELECT id, name, note FROM sqlv_item WHERE id = ${2i64}".query_one<Item>()?
+    assert two.id == 2 && two.name == name && two.note is .Some(_)
+    let one: Item = sql"SELECT id, name, note FROM sqlv_item WHERE id = ${1i64}".query_one<Item>()?
+    assert one.name == "one; still one" && one.note is .None
+    assert sql.scalar<i64>("SELECT ?1 + ?1 + ?2", [sql.int(20), sql.int(2)])? == 42
+    assert sql"SELECT count(*) FROM sqlv_item".scalar<i64>()? == 2
+    assert try { let _ = sql"SELECT id, name, note FROM sqlv_item WHERE id = ${99i64}".query_one<Item>()?; false } catch { e => e is sql.Error.NotFound }
+}
+
+priv fn cached_statements() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    // Three query shapes through a cache of two, many times over.
+    for i: i64 in 0..40 {
+        assert sql"SELECT ${i} + 1".scalar<i64>()? == i + 1
+        assert sql"SELECT ${i} + 2".scalar<i64>()? == i + 2
+        let got: Item = sql"SELECT id, name, note FROM sqlv_item WHERE id = ${1i64}".query_one<Item>()?
+        assert got.id == 1
+    }
+}
+
+priv fn nested() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut t: sql.Tx| -> i64 { t.scalar<i64>(sql"SELECT 1")? })?
+}
+
+priv fn transactions() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let inside: i64 = sql.tx_write(|mut t: sql.Tx| -> i64 {
+        let _ = t.exec(sql"INSERT INTO sqlv_item VALUES (${3i64}, ${"c"}, ${"c"})")?
+        t.scalar<i64>(sql"SELECT count(*) FROM sqlv_item")?
+    })?
+    assert inside == 3 && sql"SELECT count(*) FROM sqlv_item".scalar<i64>()? == 3
+
+    let duplicate: bool = try {
+        sql.tx_write(|mut t: sql.Tx| -> () {
+            let _ = t.exec(sql"INSERT INTO sqlv_item VALUES (${4i64}, ${"d"}, ${"d"})")?
+            let _ = t.exec(sql"INSERT INTO sqlv_item VALUES (${1i64}, ${"d"}, ${"d"})")?
+        })?
+        false
+    } catch { e => e is sql.Error.UniqueViolation }
+    assert duplicate
+    assert sql"SELECT count(*) FROM sqlv_item".scalar<i64>()? == 3
+
+    // Swallowing the error must not let the commit claim success.
+    let claimed: bool = try {
+        sql.tx_write(|mut t: sql.Tx| -> () {
+            let _ = t.exec(sql"INSERT INTO sqlv_item VALUES (${5i64}, ${"e"}, ${"e"})")?
+            try { let _ = t.exec(sql"INSERT INTO sqlv_item VALUES (${1i64}, ${"e"}, ${"e"})")? } catch { _e => () }
+        })?
+        true
+    } catch { e => !(e is sql.Error.Transaction) }
+    assert !claimed
+    assert sql"SELECT count(*) FROM sqlv_item".scalar<i64>()? == 3
+
+    let refused: bool = try {
+        sql.tx_write(|mut t: sql.Tx| -> () {
+            provide { sql.InTx(t.id()) } { let _ = nested()? }
+        })?
+        false
+    } catch { e => e is sql.Error.Usage }
+    assert refused
+    // A table change would commit what came before it, so it is refused.
+    assert try {
+        sql.tx_write(|mut t: sql.Tx| -> () {
+            let _ = t.exec(sql"INSERT INTO sqlv_item VALUES (${8i64}, ${"h"}, ${"h"})")?
+            let _ = t.exec(sql"CREATE TABLE sqlv_never (id INTEGER PRIMARY KEY)")?
+        })?
+        false
+    } catch { e => e is sql.Error.Usage }
+    assert sql"SELECT count(*) FROM sqlv_item WHERE id = ${8i64}".scalar<i64>()? == 0
+    assert try { let _ = sql.tx_with(.ReadOnly, |mut t: sql.Tx| -> i64 { t.scalar<i64>(sql"SELECT 1")? })?; false } catch { e => e is sql.Error.Usage }
+}
+
+priv fn errors_batches_tables() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE sqlv_child (id INTEGER PRIMARY KEY, item INTEGER REFERENCES sqlv_item)")?
+    assert try { let _ = sql"INSERT INTO sqlv_child VALUES (${1i64}, ${777i64})".exec()?; false } catch { e => e is sql.Error.ForeignKeyViolation }
+    assert try { let _ = sql.exec("SELEC 1", [])?; false } catch { e => e is sql.Error.Syntax { .. } }
+    assert try { let _ = sql.exec("SELECT * FROM no_such_table", [])?; false } catch { e => e is sql.Error.Usage }
+
+    let b = sql.batch()
+    let added = b.exec(sql"INSERT INTO sqlv_item VALUES (${6i64}, ${"f"}, ${"f"})")
+    let read = b.query_one<Item>(sql"SELECT id, name, note FROM sqlv_item WHERE id = ${6i64}")
+    let out = b.run()?
+    assert out.exec(added)? == 1
+    let six: Item = out.one(read)?
+    assert six.name == "f"
+
+    ignore_drop("sqlv_user")
+    sql.exec_script("CREATE TABLE \"sqlv_user\" (\"id\" INTEGER PRIMARY KEY, \"name\" NVARCHAR(100))")?
+    assert User.insert(User { id: 1, name: "Ada".concat("") })? == 1
+    let found: Option<User> = User.find(1)?
+    assert found is .Some(_)
+    assert User.update(User { id: 1, name: "Grace".concat("") })? == 1
+    assert User.delete(1)? == 1
+}
+
+priv fn pool_limits() needs { sql.Db, Virtuoso, std.test.Asserts } fails { sql.Error } {
+    // One connection: while a transaction holds it, others wait and time out.
+    let waited: bool = sql.tx_write(|mut t: sql.Tx| -> bool {
+        let _ = t.scalar<i64>(sql"SELECT 1")?
+        try { let _ = sql.scalar<i64>("SELECT 1", [])?; false } catch { e => e is sql.Error.Timeout }
+    })?
+    assert waited
+    assert sql.scalar<i64>("SELECT 1", [])? == 1
+    assert Virtuoso.stats().max_size == 1u64
+}
+
+@derive(sql.Table, Eq, Show)
+@sql.Table(name: "sqlv_thing")
+priv struct Thing {
+    id: i64,
+    name: str,
+    note: Option<str>,
+    done: bool,
+    blob: Vec<u8>,
+    price: f64,
+    small: i32,
+}
+
+@derive(sql.Patch)
+priv struct ThingPatch {
+    priv name: std.FieldPatch<str> = .Unchanged,
+    priv note: std.FieldPatch<Option<str>> = .Unchanged,
+}
+
+@derive(sql.Patch)
+priv struct KeyPatch { priv id: std.FieldPatch<i64> = .Unchanged }
+
+priv fn ids(order: sql.Query) -> str needs { sql.Db } fails { sql.Error } {
+    let got: Vec<i64> = sql.column<i64>(sql"SELECT id FROM sqlv_o ORDER BY $order")?
+    let out: str = "".concat("")
+    for i in 0u64..got.len() { out = out.concat(std.text.show(got[i])) }
+    out
+}
+
+priv fn ordering() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    ignore_drop("sqlv_o")
+    sql.exec_script("CREATE TABLE sqlv_o (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO sqlv_o VALUES (1, 20); INSERT INTO sqlv_o VALUES (2, NULL); INSERT INTO sqlv_o VALUES (3, 10)")?
+    assert ids(sql.asc(sql.ident("v")))? == "312"
+    assert ids(sql.desc(sql.ident("v")))? == "132"
+    assert ids(sql.order(sql.ident("v"), sql.Dir.Asc, sql.Nulls.First))? == "231"
+    assert ids(sql.order(sql.ident("v"), sql.Dir.Desc, sql.Nulls.First))? == "213"
+    // An expression with a parameter is written twice, so it is bound twice.
+    assert ids(sql.asc(sql"v + ${0i64}"))? == "312"
+    // Two items, and a parameter after them.
+    let by: sql.Query = sql.join_queries([sql.asc(sql"v + ${0i64}"), sql.desc(sql.ident("id"))], ", ")
+    assert sql"SELECT id FROM sqlv_o ORDER BY $by, ${1i64}".is_ok()
+    assert ids(by)? == "312"
+}
+
+priv fn patch_nested(id: i64) -> Thing needs { sql.Db } fails { sql.Error } {
+    sql.patch_one<Thing, ThingPatch, i64>(id, ThingPatch { name: .Set("under InTx".concat("")) })?
+}
+
+priv fn tables_and_patches() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    ignore_drop("sqlv_thing")
+    sql.exec_script(Thing.create_table_sql(sql.Dialect.Virtuoso))?
+    // Again: IF NOT EXISTS is understood.
+    sql.exec_script(Thing.create_table_sql(sql.Dialect.Virtuoso))?
+    let made: Thing = Thing { id: 1, name: "first 日本".concat(""), note: .None, done: true, blob: [0u8, 255u8], price: 2.5, small: -7i32 }
+    assert Thing.insert(made.clone())? == 1
+    let read: Option<Thing> = Thing.find(1)?
+    assert read == Option<Thing>.Some { value: made }
+
+    let changed: Thing = sql.patch_one<Thing, ThingPatch, i64>(1i64, ThingPatch { name: .Set("second".concat("")), note: .Set(.Some("n".concat(""))) })?
+    assert changed.name == "second" && changed.note is .Some(_) && changed.done
+    let cleared: Thing = sql.patch_one<Thing, ThingPatch, i64>(1i64, ThingPatch { note: .Clear })?
+    assert cleared.name == "second" && cleared.note is .None
+    let same: Thing = sql.patch_one<Thing, ThingPatch, i64>(1i64, ThingPatch {})?
+    assert same == cleared
+    let missing: Option<Thing> = sql.patch_opt<Thing, ThingPatch, i64>(99i64, ThingPatch { name: .Set("x".concat("")) })?
+    assert missing is .None
+    assert try { let _: Thing = sql.patch_one<Thing, KeyPatch, i64>(1i64, KeyPatch { id: .Set(2i64) })?; false } catch { e => e is sql.Error.Usage }
+
+    let in_tx: Thing = sql.tx_write(|mut t: sql.Tx| -> Thing {
+        t.patch_one<Thing, ThingPatch, i64>(1i64, ThingPatch { name: .Set("in tx".concat("")) })?
+    })?
+    assert in_tx.name == "in tx"
+    let nested_name: str = sql.tx_write(|mut t: sql.Tx| -> str {
+        provide { sql.InTx(t.id()) } { patch_nested(1i64)?.name.clone() }
+    })?
+    assert nested_name == "under InTx"
+    let after: Option<Thing> = Thing.find(1)?
+    assert after is .Some(_)
+    assert sql"SELECT name FROM sqlv_thing".scalar<str>()? == "under InTx"
+}
+
+priv fn bulk_nested() -> i64 needs { sql.Db } fails { sql.Error } {
+    let rows: [i64; 2] = [30, 31]
+    sql.insert_many("sqlv_o", ["id", "v"], rows, |v, mut out| {
+        out.push(sql.int(v))
+        out.push(sql.int(v))
+    })?
+}
+
+priv fn bulk_and_migrations() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let rows: [i64; 3] = [10, 11, 12]
+    let added: i64 = sql.insert_many("sqlv_o", ["id", "v"], rows, |v, mut out| {
+        out.push(sql.int(v))
+        out.push(sql.int(v))
+    })?
+    assert added == 3
+    // A duplicate part way through takes the whole insert back.
+    let clash: [i64; 3] = [20, 1, 21]
+    assert try {
+        let _ = sql.insert_many("sqlv_o", ["id", "v"], clash, |v, mut out| {
+            out.push(sql.int(v))
+            out.push(sql.int(v))
+        })?
+        false
+    } catch { e => e is sql.Error.UniqueViolation }
+    assert sql"SELECT count(*) FROM sqlv_o".scalar<i64>()? == 6
+    let both: i64 = sql.tx_write(|mut t: sql.Tx| -> i64 {
+        provide { sql.InTx(t.id()) } { bulk_nested()? }
+    })?
+    assert both == 2
+
+    let steps: [sql.Migration; 1] = [sql.Migration { version: 1, name: "m".concat(""), up: "CREATE TABLE sqlv_m (id INTEGER PRIMARY KEY)".concat("") }]
+    assert try { let _ = sql.migrate(steps)?; false } catch { e => e is sql.Error.Usage }
+}
+
+test "live: suite" {
+    provide { std.sys.Env.Snapshot, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, tls.Disabled } {
+        try {
+            if settings(4u64, 2u64) is .Some(cfg) {
+                provide { Open(cfg) } {
+                    let _ = dbg("queries".concat(""))
+                    queries()?
+                    let _ = dbg("cached_statements".concat(""))
+                    cached_statements()?
+                    let _ = dbg("transactions".concat(""))
+                    transactions()?
+                    let _ = dbg("errors_batches_tables".concat(""))
+                    errors_batches_tables()?
+                    let _ = dbg("ordering".concat(""))
+                    ordering()?
+                    let _ = dbg("tables_and_patches".concat(""))
+                    tables_and_patches()?
+                    let _ = dbg("bulk_and_migrations".concat(""))
+                    bulk_and_migrations()?
+                }
+            }
+            if settings(1u64, 8u64) is .Some(cfg) {
+                provide { Open(cfg) } {
+                    let _ = dbg("pool_limits".concat(""))
+                    pool_limits()?
+                }
+            }
+        } catch { e => { let _e = dbg(e)
+            assert false } }
+    }
+}
+
+priv fn tls_queries() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let name: str = "héllo 日本".concat("")
+    assert sql"SELECT $name".scalar<str>()? == name
+    for i: i64 in 0..25 { assert sql"SELECT ${i} + 1".scalar<i64>()? == i + 1 }
+    assert sql.tx_write(|mut t: sql.Tx| -> i64 { t.scalar<i64>(sql"SELECT 7")? })? == 7
+}
+
+test "live: pool over TLS" {
+    provide { std.sys.Env.Snapshot, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, tls.Unaudited } {
+        let port: str = std.sys.Env.var_non_empty("VIRT_TEST_TLS_PORT") ?? "".concat("")
+        let ca: str = std.sys.Env.var_non_empty("VIRT_TEST_CA_PEM") ?? "".concat("")
+        if port.len() > 0u64 {
+            if settings(3u64, 8u64) is .Some(cfg) {
+                let number: u64 = try { std.num.parse_u64(port)? } catch {
+                    std.Malformed { .. } => 0u64,
+                    std.Overflow { .. } => 0u64,
+                }
+                cfg.server.port = number.to_u16()
+                cfg.server.security = .Tls { ca_pem: ca, server_name: "".concat("") }
+                try {
+                    provide { Open(cfg) } { tls_queries()? }
+                } catch { e => { let _e = dbg(e)
+                    assert false } }
+                // With an unrelated CA the same pool cannot connect at all.
+                cfg.server.security = .Tls { ca_pem: std.sys.Env.var_non_empty("VIRT_TEST_OTHER_CA_PEM") ?? "".concat(""), server_name: "".concat("") }
+                let refused: bool = try {
+                    provide { Open(cfg) } { let _ = sql.scalar<i64>("SELECT 1", [])? }
+                    false
+                } catch { e => e is sql.Error.Connection }
+                assert refused
+            }
+        }
+    }
+}

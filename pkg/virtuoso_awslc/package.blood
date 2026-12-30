@@ -1,0 +1,14 @@
+/// Runs the Virtuoso client's TLS over AWS-LC. Kept apart so that neither
+/// `virtuoso` nor its adapter depends on native code.
+Package {
+    name: "virtuoso_awslc"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "virtuoso", caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "sql", caps: [.Clock] },
+        Dep { name: "sql.virtuoso", caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "tls", caps: [.Fs] },
+        Dep { name: "tls.awslc", allow_ffi: true, caps: [.Fs, .Random] },
+    ]
+}

@@ -1,0 +1,30 @@
+/// `sql.Db` over a Virtuoso connection pool.
+namespace sql.virtuoso
+
+/// What Virtuoso offers beside `sql.Db`.
+pub service Virtuoso {
+    fn stats() -> pool.Stats
+    fn last_server_error() -> Option<virtuoso.Error>
+    fn clear_stmt_caches()
+}
+
+/// A pool that lives as long as the `provide` block.
+pub layer Open(config: PoolConfig): sql.Db, Virtuoso needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { sql.Error } {
+    let pool: Pool = Pool.open(config)?
+    defer Pool.close(move pool)
+
+    fn dialect() -> sql.Dialect { .Virtuoso }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(pool, tx, kind, s, params, stmt_id)? }
+    fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { pool_end(pool, tx_id, true)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { pool_end(pool, tx_id, false)? }
+    /// Virtuoso has no savepoints, so nested transactions are refused.
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        let _ = (tx_id, op, seq)
+        fail sql.Error.Usage
+    }
+    fn stats() -> pool.Stats { pool.stats() }
+    fn last_server_error() -> Option<virtuoso.Error> { pool.last_server_error() }
+    fn clear_stmt_caches() { pool.clear_stmt_caches() }
+}

@@ -1,0 +1,123 @@
+/// Values, errors and placeholders between `pkg/sql` and `pkg/virtuoso`.
+namespace sql.virtuoso
+
+priv fn map_state(state: str) -> sql.Error {
+    if state == "40001" { .Busy }
+    else if state == "S1T00" { .Timeout }
+    else if state == "37000" { .Syntax { at: 0u64 } }
+    else if std.text.starts_with(state, "22") { .Decode }
+    else if std.text.starts_with(state, "23") { .Constraint }
+    else if std.text.starts_with(state, "25") { .Transaction }
+    else if std.text.starts_with(state, "08") || std.text.starts_with(state, "28") { .Connection }
+    else if std.text.starts_with(state, "42") || std.text.starts_with(state, "07") { .Usage }
+    else { .Internal }
+}
+
+/// Virtuoso reports unique and foreign-key violations under states that do not
+/// tell them apart, so its `SRxxx` message code is read first.
+priv fn map_error(e: virtuoso.Error) -> sql.Error {
+    match e {
+        .Io(_) => .Connection,
+        .Login => .Connection,
+        .Closed => .Connection,
+        .Timeout => .Timeout,
+        .Protocol(_) => .Internal,
+        .Usage(_) => .Usage,
+        .Tls(_) => .Connection,
+        .Aborted => .Transaction,
+        .Server { state, code, .. } => {
+            if code == "SR175" || code == "SR197" || code == "SR261" { .UniqueViolation }
+            else if code == "SR306" { .ForeignKeyViolation }
+            else { map_state(state) }
+        },
+    }
+}
+
+priv fn to_param(v: sql.Val) -> virtuoso.Param fails { sql.Error } {
+    match v {
+        sql.Val.Null => virtuoso.Param.Null,
+        sql.Val.Bool(b) => virtuoso.Param.Int(if b { 1 } else { 0 }),
+        sql.Val.Int(i) => virtuoso.Param.Int(i),
+        sql.Val.Real(f) => virtuoso.Param.Float(f),
+        sql.Val.Text(s) => virtuoso.Param.Text(s.clone()),
+        sql.Val.Bytes(b) => virtuoso.Param.Bytes(b.clone()),
+        sql.Val.Ext { .. } => fail sql.Error.Usage,
+    }
+}
+
+priv fn to_val(v: virtuoso.Value) -> sql.Val fails { sql.Error } {
+    match v {
+        virtuoso.Value.Null => sql.Val.Null,
+        virtuoso.Value.Int(i) => sql.Val.Int(i),
+        virtuoso.Value.Float(f) => sql.Val.Real(f),
+        virtuoso.Value.Decimal(t) => sql.Val.Text(t.clone()),
+        virtuoso.Value.Text(t) => sql.Val.Text(t.clone()),
+        virtuoso.Value.Bytes(b) => sql.Val.Bytes(b.clone()),
+        virtuoso.Value.DateTime(d) => sql.Val.Text(d.text()),
+        // A long value that was not sent inline cannot be read yet.
+        virtuoso.Value.Long(_) => fail sql.Error.Decode,
+    }
+}
+
+priv fn to_rows(r: virtuoso.ResultSet) -> sql.Rows fails { sql.Error } {
+    let columns: Vec<str> = Vec.new<str>()
+    for i in 0u64..r.columns.len() { columns.push(r.columns[i].name.clone()) }
+    let items: Vec<sql.Record> = Vec.with_capacity<sql.Record>(r.rows.len())
+    for i in 0u64..r.rows.len() {
+        let vals: Vec<sql.Val> = Vec.new<sql.Val>()
+        for j in 0u64..r.rows[i].len() { vals.push(to_val(r.rows[i][j])?) }
+        items.push(sql.Record { vals })
+    }
+    sql.Rows { columns, items }
+}
+
+/// Virtuoso takes `?` only. Rewrite `?1`, `?2` (which may repeat) to `?` and put
+/// the parameters in the order the rewritten text uses them.
+priv fn bind(query: str, params: [sql.Val]) -> (str, Vec<virtuoso.Param>) fails { sql.Error } {
+    let src: [u8] = query
+    let n: u64 = src.len()
+    let out = std.bytes.Bytes.new()
+    let order: Vec<u64> = Vec.new<u64>()
+    let numbered: bool = false
+    let next: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if src[i] == '?' {
+            let j: u64 = i + 1u64
+            let number: u64 = 0u64
+            while j < n && src[j] >= '0' && src[j] <= '9' && number <= 100_000u64 {
+                number = number * 10u64 + (src[j] - '0').to_u64()
+                j += 1u64
+            }
+            if j > i + 1u64 {
+                if number == 0u64 || number > params.len() { fail sql.Error.Usage }
+                numbered = true
+                next = number
+                order.push(number - 1u64)
+            } else {
+                order.push(next)
+                next += 1u64
+            }
+            out.push_byte('?')
+            i = j
+        } else {
+            let end: u64 = sql.internal.skip_sql_span(query, i, sql.Dialect.Virtuoso)?
+            let stop: u64 = if end > i { end } else { i + 1u64 }
+            while i < stop {
+                out.push_byte(src[i])
+                i += 1u64
+            }
+        }
+    }
+    let bound: Vec<virtuoso.Param> = Vec.new<virtuoso.Param>()
+    if !numbered {
+        for k in 0u64..params.len() { bound.push(to_param(params[k])?) }
+        return (query.clone(), bound)
+    }
+    for k in 0u64..order.len() {
+        if order[k] >= params.len() { fail sql.Error.Usage }
+        bound.push(to_param(params[order[k]])?)
+    }
+    let text: str = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => fail sql.Error.Usage }
+    (move text, bound)
+}

@@ -1,0 +1,17 @@
+/// Virtuoso `sql.Db` adapter and connection pool over `pkg/virtuoso` and
+/// `pkg/pool` (`namespace sql.virtuoso`).
+Package {
+    name: "sql.virtuoso"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Clock, .Env, .Net, .Random]
+    deps: [
+        Dep { name: "sql", caps: [.Clock] },
+        Dep { name: "virtuoso", caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "pool" },
+        Dep { name: "tls", caps: [.Fs] },
+    ]
+    batches: [
+        Batch { name: "sql.virtuoso", include: ["pkg/sql/virtuoso/*.blood"], exclude: ["pkg/sql/virtuoso/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/sql/virtuoso/*_tests.blood"] }
+    ]
+}

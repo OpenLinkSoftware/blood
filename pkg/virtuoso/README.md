@@ -54,7 +54,8 @@ The application chooses the TLS code by the layer it provides:
 | `tls.Disabled` | For programs that only use `.Plain` |
 
 AWS-LC needs `Dep { name: "tls.awslc", allow_ffi: true, caps: [.Fs, .Random] }`
-in the application's package; the build downloads the pinned archive.  With AWS-LC the handshake and
+in the application's package; the build downloads the pinned archive. See
+`pkg/virtuoso_awslc` for a working example.  With AWS-LC the handshake and
 certificate checks run in AWS-LC; the Blood code around it (`tls`, `tls.io`) is
 still marked pre-alpha and unaudited.
 

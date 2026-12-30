@@ -1,0 +1,367 @@
+/// A bounded pool of Virtuoso connections, their statement caches, and the
+/// transactions that hold one of them.
+namespace sql.virtuoso
+
+pub struct PoolConfig {
+    pub server: virtuoso.Config,
+    pub max_size: u64 = 10u64,
+    /// The longest to wait for a free connection. 0 does not wait.
+    pub acquire_timeout_ms: u64 = 5_000u64,
+    pub stmt_cache: sql.StmtCache = .Lru { cap: 64u64 },
+}
+
+priv struct Cached { priv id: u64, priv text: str, priv st: virtuoso.Statement }
+
+priv linear struct PooledConn {
+    priv conn: virtuoso.Conn,
+    priv cache: Vec<Cached>,
+    priv epoch: u64,
+}
+
+priv linear struct Lease {
+    priv pc: PooledConn,
+    priv ticket: pool.LeaseTicket,
+}
+
+priv linear struct Held { priv lease: Lease }
+
+/// `id` 0 marks a free slot; an empty `entry` with an `id` means in use.
+priv struct Slot { priv id: u64, priv entry: Option<Held> }
+
+priv struct State {
+    priv pool: pool.Pool<PooledConn>,
+    priv epoch: u64,
+    priv txs: Vec<Slot>,
+    priv last: Option<virtuoso.Error>,
+}
+
+pub struct Pool {
+    priv server: virtuoso.Config,
+    priv cache_cap: u64,
+    priv wait_ms: u64,
+    priv permits: std.sync.Shared<std.sync.Semaphore>,
+    priv inner: std.sync.Shared<std.sync.Mutex<State>>,
+}
+
+pub fn Pool.open(config: PoolConfig) -> Pool fails { sql.Error } {
+    let cap: u64 = sql.StmtCache.cap(config.stmt_cache)?
+    if config.max_size == 0u64 { fail sql.Error.Usage }
+    let limits: pool.Config = pool.Config { max_size: config.max_size, min_idle: 0u64, idle_ttl_ns: 0u64, max_lifetime_ns: 0u64 }
+    let inner: pool.Pool<PooledConn> = try { pool.Pool.new<PooledConn>(limits)? } catch { _e => fail sql.Error.Usage }
+    Pool {
+        server: config.server.clone(),
+        cache_cap: cap,
+        wait_ms: config.acquire_timeout_ms,
+        permits: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(config.max_size)),
+        inner: std.sync.Shared.new_mutex<State>(State { pool: move inner, epoch: 0u64, txs: [], last: .None }),
+    }
+}
+
+pub fn Pool.stats(p: Pool) -> pool.Stats {
+    std.sync.Shared.with_mutex<State, pool.Stats>(p.inner, |mut st: State| -> pool.Stats { st.pool.stats() })
+}
+
+/// The latest server-side or connection error on any connection of this pool.
+pub fn Pool.last_server_error(p: Pool) -> Option<virtuoso.Error> {
+    std.sync.Shared.with_mutex<State, Option<virtuoso.Error>>(p.inner, |mut st: State| -> Option<virtuoso.Error> { st.last.clone() })
+}
+
+/// Drop cached statements as each connection is next used. Call after changing a
+/// table.
+pub fn Pool.clear_stmt_caches(p: Pool) {
+    std.sync.Shared.with_mutex<State, ()>(p.inner, |mut st: State| { st.epoch += 1u64 })
+}
+
+priv fn record(p: Pool, e: virtuoso.Error) -> sql.Error {
+    let mapped: sql.Error = map_error(e)
+    std.sync.Shared.with_mutex<State, ()>(p.inner, |mut st: State| { st.last = Option<virtuoso.Error>.Some { value: e.clone() } })
+    mapped
+}
+
+priv fn free_permit(p: Pool) {
+    std.sync.Shared.with<std.sync.Semaphore, ()>(p.permits, |s: std.sync.Semaphore| { s.release(1u64) })
+}
+
+priv fn take_permit(p: Pool) fails { sql.Error } {
+    let wait_ms: u64 = p.wait_ms
+    let got: bool = std.sync.Shared.with<std.sync.Semaphore, bool>(p.permits, |s: std.sync.Semaphore| -> bool {
+        if wait_ms == 0u64 { s.try_acquire_one() } else { s.acquire_timeout(1u64, std.time.nanos(wait_ms * 1_000_000u64)) }
+    })
+    if !got { fail (if wait_ms == 0u64 { sql.Error.Busy } else { sql.Error.Timeout }) }
+}
+
+priv fn close_conn(move pc: PooledConn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let PooledConn { conn, .. } = move pc
+    conn.close()
+}
+
+priv fn close_all(move list: Vec<PooledConn>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    for pc in move list { close_conn(move pc) }
+}
+
+priv fn acquire(p: Pool) -> Lease needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { sql.Error } {
+    take_permit(p)?
+    let now: u64 = std.sys.Clock.now()
+    let outcome: Result<pool.AcquireOutcome<PooledConn>, pool.Error> =
+        std.sync.Shared.with_mutex<State, Result<pool.AcquireOutcome<PooledConn>, pool.Error>>(p.inner, |mut st: State| -> Result<pool.AcquireOutcome<PooledConn>, pool.Error> {
+            try { .Ok(st.pool.acquire(now)?) } catch { e => .Err(e) }
+        })
+    match move outcome {
+        .Err(_) => {
+            free_permit(p)
+            fail sql.Error.Busy
+        },
+        .Ok(.Reused { value: pc, ticket }) => Lease { pc: move pc, ticket: move ticket },
+        .Ok(.Create { ticket }) => {
+            let dialed: Result<virtuoso.Conn, virtuoso.Error> = try { .Ok(virtuoso.connect(p.server)?) } catch { e => .Err(e) }
+            match move dialed {
+                .Err(e) => {
+                    std.sync.Shared.with_mutex<State, ()>(p.inner, |mut st: State| { st.pool.discard(move ticket) })
+                    free_permit(p)
+                    fail record(p, e)
+                },
+                .Ok(conn) => {
+                    let epoch: u64 = std.sync.Shared.with_mutex<State, u64>(p.inner, |mut st: State| -> u64 { st.epoch })
+                    Lease { pc: PooledConn { conn: move conn, cache: [], epoch }, ticket: move ticket }
+                },
+            }
+        },
+    }
+}
+
+/// Give a connection back. One that is dead or still in a transaction is closed.
+priv fn release(p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let Lease { pc, ticket } = move lease
+    let healthy: bool = pc.conn.is_alive() && !pc.conn.in_transaction()
+    let now: u64 = std.sys.Clock.now()
+    let leftover: Option<PooledConn> = std.sync.Shared.with_mutex<State, Option<PooledConn>>(p.inner, |mut st: State| -> Option<PooledConn> {
+        st.pool.release_if_healthy(move ticket, move pc, healthy, now)
+    })
+    let retired: Vec<PooledConn> = std.sync.Shared.with_mutex<State, Vec<PooledConn>>(p.inner, |mut st: State| -> Vec<PooledConn> { st.pool.drain_retired() })
+    if move leftover is .Some(dropped) { close_conn(move dropped) }
+    close_all(move retired)
+    free_permit(p)
+}
+
+priv fn drop_oldest(mut pc: PooledConn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { virtuoso.Error } {
+    let old: Option<Cached> = try { .Some(pc.cache.remove(0u64)?) } catch { std.NotFound { .. } => .None }
+    if move old is .Some(entry) { pc.conn.drop_statement(move entry.st)? }
+}
+
+/// Run one statement on a leased connection, through its cache when `stmt_id`
+/// asks for that.
+priv fn run_on(mut pc: PooledConn, cap: u64, epoch: u64, query: str, params: [virtuoso.Param], stmt_id: u64) -> virtuoso.ResultSet needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { virtuoso.Error } {
+    if pc.epoch != epoch {
+        while pc.cache.len() > 0u64 { drop_oldest(mut pc)? }
+        pc.epoch = epoch
+    }
+    if stmt_id == 0u64 || cap == 0u64 { return pc.conn.query(query, params)? }
+    for i in 0u64..pc.cache.len() {
+        if pc.cache[i].id == stmt_id && pc.cache[i].text == query {
+            return pc.conn.run(pc.cache[i].st, params)?
+        }
+    }
+    let st: virtuoso.Statement = pc.conn.prepare(query)?
+    if pc.cache.len() >= cap {
+        // The oldest goes first.
+        drop_oldest(mut pc)?
+    }
+    pc.cache.push(Cached { id: stmt_id, text: query.clone(), st })
+    pc.conn.run(pc.cache[pc.cache.len() - 1u64].st, params)?
+}
+
+priv fn current_epoch(p: Pool) -> u64 {
+    std.sync.Shared.with_mutex<State, u64>(p.inner, |mut st: State| -> u64 { st.epoch })
+}
+
+// ---- transactions ----
+
+priv fn take_tx(p: Pool, tx_id: u64) -> Lease fails { sql.Error } {
+    let got: (Option<Held>, bool) = std.sync.Shared.with_mutex<State, (Option<Held>, bool)>(p.inner, |mut st: State| -> (Option<Held>, bool) {
+        for i in 0u64..st.txs.len() {
+            if tx_id != 0u64 && st.txs[i].id == tx_id {
+                return (std.mem.replace<Option<Held>>(mut st.txs[i].entry, .None), true)
+            }
+        }
+        (.None, false)
+    })
+    let (entry, known) = move got
+    match move entry {
+        .Some(held) => {
+            let Held { lease } = move held
+            move lease
+        },
+        // Known but empty: another call is using it.
+        .None => fail (if known { sql.Error.Busy } else { sql.Error.Transaction }),
+    }
+}
+
+/// Put a transaction's connection back. A dead one ends the transaction.
+priv fn put_tx(p: Pool, tx_id: u64, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    if !lease.pc.conn.is_alive() {
+        forget_tx(p, tx_id)
+        release(p, move lease)
+        return
+    }
+    let held: Held = Held { lease: move lease }
+    let lost: Option<Held> = std.sync.Shared.with_mutex<State, Option<Held>>(p.inner, |mut st: State| -> Option<Held> {
+        for i in 0u64..st.txs.len() {
+            if st.txs[i].id == tx_id {
+                return std.mem.replace<Option<Held>>(mut st.txs[i].entry, .Some(move held))
+            }
+        }
+        .Some(move held)
+    })
+    if move lost is .Some(h) {
+        let Held { lease: orphan } = move h
+        release(p, move orphan)
+    }
+}
+
+priv fn forget_tx(p: Pool, tx_id: u64) {
+    std.sync.Shared.with_mutex<State, ()>(p.inner, |mut st: State| {
+        for i in 0u64..st.txs.len() {
+            if st.txs[i].id == tx_id { st.txs[i].id = 0u64 }
+        }
+    })
+}
+
+priv fn pool_begin(p: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { sql.Error } {
+    // The server is not known to enforce a read-only transaction.
+    if mode is .ReadOnly { fail sql.Error.Usage }
+    let lease: Lease = acquire(p)?
+    let started: Result<(), virtuoso.Error> = try {
+        if mode is .Exclusive { lease.pc.conn.begin_serializable()? } else { lease.pc.conn.begin()? }
+        .Ok(())
+    } catch { e => .Err(e) }
+    if started is .Err(e) {
+        let why: virtuoso.Error = e.clone()
+        release(p, move lease)
+        fail record(p, why)
+    }
+    let id: u64 = std.sync.next_unique_id()
+    let held: Held = Held { lease: move lease }
+    let lost: Option<Held> = std.sync.Shared.with_mutex<State, Option<Held>>(p.inner, |mut st: State| -> Option<Held> {
+        for i in 0u64..st.txs.len() {
+            if st.txs[i].id == 0u64 {
+                st.txs[i].id = id
+                return std.mem.replace<Option<Held>>(mut st.txs[i].entry, .Some(move held))
+            }
+        }
+        st.txs.push(Slot { id, entry: .Some(move held) })
+        .None
+    })
+    if move lost is .Some(h) {
+        let Held { lease: orphan } = move h
+        release(p, move orphan)
+    }
+    id
+}
+
+priv fn pool_end(p: Pool, tx_id: u64, commit: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { sql.Error } {
+    let lease: Lease = take_tx(p, tx_id)?
+    let ended: Result<(), virtuoso.Error> = try {
+        if commit { lease.pc.conn.commit()? } else { lease.pc.conn.rollback()? }
+        .Ok(())
+    } catch { e => .Err(e) }
+    forget_tx(p, tx_id)
+    release(p, move lease)
+    if ended is .Err(e) { fail record(p, e.clone()) }
+}
+
+// ---- statements ----
+
+priv fn outcome(kind: sql.BatchKind, r: virtuoso.ResultSet) -> sql.BatchOut fails { sql.Error } {
+    match kind {
+        .Exec => .Exec { changes: r.affected ?? 0 },
+        .Query | .Returning => .Rows { rows: to_rows(r)? },
+    }
+}
+
+priv fn pool_run(p: Pool, tx: sql.TxScope, kind: sql.BatchKind, query: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { sql.Error } {
+    // Bind before taking a connection, so a bad call costs nothing.
+    let (text, bound) = bind(query, params)?
+    let epoch: u64 = current_epoch(p)
+    let lease: Lease = match tx {
+        .Auto => acquire(p)?,
+        .In(id) => take_tx(p, id)?,
+    }
+    let ran: Result<virtuoso.ResultSet, virtuoso.Error> = try {
+        .Ok(run_on(mut lease.pc, p.cache_cap, epoch, text, bound.view_of(), stmt_id)?)
+    } catch { e => .Err(e) }
+    match tx {
+        .Auto => release(p, move lease),
+        .In(id) => put_tx(p, id, move lease),
+    }
+    match move ran {
+        .Err(e) => fail record(p, e),
+        .Ok(r) => outcome(kind, r)?,
+    }
+}
+
+/// Run a script one statement at a time on one connection. Outside a
+/// transaction, statements before a failure stay done.
+priv fn pool_exec_script(p: Pool, script: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { sql.Error } {
+    let statements: Vec<str> = sql.internal.split_statements(script, sql.Dialect.Virtuoso)?
+    let lease: Lease = acquire(p)?
+    let ran: Result<(), virtuoso.Error> = try {
+        for i in 0u64..statements.len() { let _ = lease.pc.conn.query(statements[i], [])? }
+        .Ok(())
+    } catch { e => .Err(e) }
+    release(p, move lease)
+    if ran is .Err(e) { fail record(p, e.clone()) }
+}
+
+/// Close every connection. Open transactions are rolled back.
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    loop {
+        let next: Option<Held> = std.sync.Shared.with_mutex<State, Option<Held>>(p.inner, |mut st: State| -> Option<Held> {
+            for i in 0u64..st.txs.len() {
+                if st.txs[i].entry is .Some(_) {
+                    st.txs[i].id = 0u64
+                    return std.mem.replace<Option<Held>>(mut st.txs[i].entry, .None)
+                }
+            }
+            .None
+        })
+        match move next {
+            .Some(held) => {
+                let Held { lease } = move held
+                release(p, move lease)
+            },
+            .None => break,
+        }
+    }
+    let idle: Vec<PooledConn> = std.sync.Shared.with_mutex<State, Vec<PooledConn>>(p.inner, |mut st: State| -> Vec<PooledConn> { st.pool.close() })
+    close_all(move idle)
+    let Pool { permits, inner, .. } = move p
+    std.sync.Shared.release<std.sync.Semaphore>(move permits)
+    let state: State = sole_state(move inner)
+    let State { pool: connections, txs, .. } = move state
+    // Every transaction was ended above, so the slots are empty.
+    for slot in move txs {
+        let Slot { entry, .. } = move slot
+        if move entry is .Some(held) {
+            let Held { lease } = move held
+            let Lease { pc, ticket } = move lease
+            connections.discard(move ticket)
+            close_conn(move pc)
+        }
+    }
+    close_all(connections.into_idle())
+}
+
+priv fn not_shared(bad: bool) requires !bad {}
+
+priv fn sole_state(move sh: std.sync.Shared<std.sync.Mutex<State>>) -> State {
+    loop (cur: std.sync.Shared<std.sync.Mutex<State>> = move sh) {
+        match move std.sync.Shared.try_unwrap_mutex<State>(move cur) {
+            .Ok(st) => break move st,
+            .Err(still) => {
+                // `Pool.inner` is private and never cloned.
+                not_shared(true)
+                continue(move still)
+            },
+        }
+    }
+}
