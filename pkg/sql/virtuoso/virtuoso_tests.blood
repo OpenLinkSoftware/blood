@@ -233,7 +233,12 @@ priv fn tables_and_patches() needs { sql.Db, std.test.Asserts } fails { sql.Erro
     assert same == cleared
     let missing: Option<Thing> = sql.patch_opt<Thing, ThingPatch, i64>(99i64, ThingPatch { name: .Set("x".concat("")) })?
     assert missing is .None
-    assert try { let _: Thing = sql.patch_one<Thing, KeyPatch, i64>(1i64, KeyPatch { id: .Set(2i64) })?; false } catch { e => e is sql.Error.Usage }
+    let moved: Thing = sql.patch_one<Thing, KeyPatch, i64>(1i64, KeyPatch { id: .Set(2i64) })?
+    assert moved.id == 2 && moved.name == "second"
+    let gone: Option<Thing> = Thing.find(1)?
+    assert gone is .None
+    let back: Thing = sql.patch_one<Thing, KeyPatch, i64>(2i64, KeyPatch { id: .Set(1i64) })?
+    assert back == cleared
 
     let in_tx: Thing = sql.tx_write(|mut t: sql.Tx| -> Thing {
         t.patch_one<Thing, ThingPatch, i64>(1i64, ThingPatch { name: .Set("in tx".concat("")) })?
@@ -283,7 +288,7 @@ priv fn bulk_and_migrations() needs { sql.Db, std.test.Asserts } fails { sql.Err
 }
 
 test "live: suite" {
-    provide { std.sys.Env.Snapshot, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, tls.Disabled } {
+    provide { std.sys.Env.Snapshot, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, tls.Disabled } {
         try {
             if settings(4u64, 2u64) is .Some(cfg) {
                 provide { Open(cfg) } {
@@ -322,7 +327,7 @@ priv fn tls_queries() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
 }
 
 test "live: pool over TLS" {
-    provide { std.sys.Env.Snapshot, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, tls.Unaudited } {
+    provide { std.sys.Env.Snapshot, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, tls.Unaudited } {
         let port: str = std.sys.Env.var_non_empty("VIRT_TEST_TLS_PORT") ?? "".concat("")
         let ca: str = std.sys.Env.var_non_empty("VIRT_TEST_CA_PEM") ?? "".concat("")
         if port.len() > 0u64 {

@@ -200,11 +200,17 @@ priv fn patch_then_read(
     move id_val: Val,
     cols: [str],
 ) -> Rows needs { Db } fails { Error } {
-    // Changing the key would leave nothing to read the row back by.
-    for i in 0u64..up.sets.len() {
-        if std.text.eq_ignore_ascii_case(up.sets[i].col, id_col) { fail Error.Usage }
-    }
+    // A patch may change the key itself; the row is then read by its new value.
     let key: Val = id_val.clone()
+    for i in 0u64..up.sets.len() {
+        if std.text.eq_ignore_ascii_case(up.sets[i].col, id_col) {
+            match up.sets[i].op {
+                SetOp.Value { val } => key = val.clone(),
+                SetOp.Null => fail Error.Constraint,
+                SetOp.Default => fail Error.Usage,
+            }
+        }
+    }
     up.wheres.push(WhereItem.Eq { col: id_col.clone(), val: move id_val })
     up.returning = ReturningMode.None
     let (write, params) = update_build_for(up, Db.dialect(), Option.None)?

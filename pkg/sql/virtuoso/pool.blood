@@ -90,16 +90,16 @@ priv fn take_permit(p: Pool) fails { sql.Error } {
     if !got { fail (if wait_ms == 0u64 { sql.Error.Busy } else { sql.Error.Timeout }) }
 }
 
-priv fn close_conn(move pc: PooledConn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+priv fn close_conn(move pc: PooledConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let PooledConn { conn, .. } = move pc
     conn.close()
 }
 
-priv fn close_all(move list: Vec<PooledConn>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+priv fn close_all(move list: Vec<PooledConn>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     for pc in move list { close_conn(move pc) }
 }
 
-priv fn acquire(p: Pool) -> Lease needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { sql.Error } {
+priv fn acquire(p: Pool) -> Lease needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
     take_permit(p)?
     let now: u64 = std.sys.Clock.now()
     let outcome: Result<pool.AcquireOutcome<PooledConn>, pool.Error> =
@@ -130,7 +130,7 @@ priv fn acquire(p: Pool) -> Lease needs { std.sys.Net, std.sys.Poll, std.sys.Clo
 }
 
 /// Give a connection back. One that is dead or still in a transaction is closed.
-priv fn release(p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+priv fn release(p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } {
     let Lease { pc, ticket } = move lease
     let healthy: bool = pc.conn.is_alive() && !pc.conn.in_transaction()
     let now: u64 = std.sys.Clock.now()
@@ -143,14 +143,14 @@ priv fn release(p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, s
     free_permit(p)
 }
 
-priv fn drop_oldest(mut pc: PooledConn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { virtuoso.Error } {
+priv fn drop_oldest(mut pc: PooledConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { virtuoso.Error } {
     let old: Option<Cached> = try { .Some(pc.cache.remove(0u64)?) } catch { std.NotFound { .. } => .None }
     if move old is .Some(entry) { pc.conn.drop_statement(move entry.st)? }
 }
 
 /// Run one statement on a leased connection, through its cache when `stmt_id`
 /// asks for that.
-priv fn run_on(mut pc: PooledConn, cap: u64, epoch: u64, query: str, params: [virtuoso.Param], stmt_id: u64) -> virtuoso.ResultSet needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { virtuoso.Error } {
+priv fn run_on(mut pc: PooledConn, cap: u64, epoch: u64, query: str, params: [virtuoso.Param], stmt_id: u64) -> virtuoso.ResultSet needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { virtuoso.Error } {
     if pc.epoch != epoch {
         while pc.cache.len() > 0u64 { drop_oldest(mut pc)? }
         pc.epoch = epoch
@@ -197,7 +197,7 @@ priv fn take_tx(p: Pool, tx_id: u64) -> Lease fails { sql.Error } {
 }
 
 /// Put a transaction's connection back. A dead one ends the transaction.
-priv fn put_tx(p: Pool, tx_id: u64, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+priv fn put_tx(p: Pool, tx_id: u64, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } {
     if !lease.pc.conn.is_alive() {
         forget_tx(p, tx_id)
         release(p, move lease)
@@ -226,7 +226,7 @@ priv fn forget_tx(p: Pool, tx_id: u64) {
     })
 }
 
-priv fn pool_begin(p: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { sql.Error } {
+priv fn pool_begin(p: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
     // The server is not known to enforce a read-only transaction.
     if mode is .ReadOnly { fail sql.Error.Usage }
     let lease: Lease = acquire(p)?
@@ -258,7 +258,7 @@ priv fn pool_begin(p: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Net, std.sy
     id
 }
 
-priv fn pool_end(p: Pool, tx_id: u64, commit: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { sql.Error } {
+priv fn pool_end(p: Pool, tx_id: u64, commit: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
     let lease: Lease = take_tx(p, tx_id)?
     let ended: Result<(), virtuoso.Error> = try {
         if commit { lease.pc.conn.commit()? } else { lease.pc.conn.rollback()? }
@@ -278,7 +278,7 @@ priv fn outcome(kind: sql.BatchKind, r: virtuoso.ResultSet) -> sql.BatchOut fail
     }
 }
 
-priv fn pool_run(p: Pool, tx: sql.TxScope, kind: sql.BatchKind, query: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { sql.Error } {
+priv fn pool_run(p: Pool, tx: sql.TxScope, kind: sql.BatchKind, query: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
     // Bind before taking a connection, so a bad call costs nothing.
     let (text, bound) = bind(query, params)?
     let epoch: u64 = current_epoch(p)
@@ -301,7 +301,7 @@ priv fn pool_run(p: Pool, tx: sql.TxScope, kind: sql.BatchKind, query: str, para
 
 /// Run a script one statement at a time on one connection. Outside a
 /// transaction, statements before a failure stay done.
-priv fn pool_exec_script(p: Pool, script: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { sql.Error } {
+priv fn pool_exec_script(p: Pool, script: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
     let statements: Vec<str> = sql.internal.split_statements(script, sql.Dialect.Virtuoso)?
     let lease: Lease = acquire(p)?
     let ran: Result<(), virtuoso.Error> = try {
@@ -313,7 +313,7 @@ priv fn pool_exec_script(p: Pool, script: str) needs { std.sys.Net, std.sys.Poll
 }
 
 /// Close every connection. Open transactions are rolled back.
-pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } {
     loop {
         let next: Option<Held> = std.sync.Shared.with_mutex<State, Option<Held>>(p.inner, |mut st: State| -> Option<Held> {
             for i in 0u64..st.txs.len() {

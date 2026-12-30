@@ -1,7 +1,7 @@
 # sql.virtuoso
 
 Virtuoso for Blood's [`pkg/sql`](https://github.com/anomalyco/blood/tree/dev/pkg/sql),
-over `pkg/virtuoso`. Draft. **Draft; do not use in production.** TLS is described in `pkg/virtuoso`.
+over `pkg/virtuoso`. Draft. Do not use in production. TLS is described in `pkg/virtuoso`.
 
 ```blood
 pub fn main() fails { sql.Error } {
@@ -31,7 +31,7 @@ statement cache.
 | A failed statement in a transaction | Only rollback is possible |
 | `CREATE`, `ALTER`, `DROP` in a transaction | Fail with `Usage`: they would commit it |
 | `returning_*`, `Update.returning_*` | Not available: no `RETURNING` |
-| `patch_one`, `patch_opt` | Update then read, in one transaction. Patching the primary key fails |
+| `patch_one`, `patch_opt` | Update then read, in one transaction. A patch may change the primary key |
 | `sql.migrate` | Fails with `Usage`: a migration could not be applied atomically |
 | `insert_many` | One statement per row |
 | `asc` / `desc` with `NULL`s placed against Virtuoso's order | The expression is evaluated twice |
