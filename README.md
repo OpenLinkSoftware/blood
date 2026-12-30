@@ -13,7 +13,7 @@ client under MIT.
 
 ```blood
 pub fn main() fails { virtuoso.Error, std.sys.IoError } {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, tls.Unaudited } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, tls.Unaudited } {
         let c = virtuoso.connect(virtuoso.Config {
             host: "localhost", port: 1112, user: "demo", password: "demo",
             security: .Tls { ca_pem: "-----BEGIN CERTIFICATE----- ...", server_name: "" },
@@ -30,8 +30,8 @@ pub fn main() fails { virtuoso.Error, std.sys.IoError } {
 }
 ```
 
-`host` must be an IP address or `localhost`. For a named server, give its
-address as `host` and its name as `server_name`.
+`host` is an IP address or a host name. A name with several addresses is tried
+address by address.
 
 ## TLS
 
@@ -41,9 +41,9 @@ address as `host` and its name as `server_name`.
 |---|---|
 | `.Plain` | Nothing is encrypted or checked. For `localhost` or a tunnel |
 | `.Tls { ca_pem, server_name }` | TLS 1.3 to the server's SSL port. The certificate must chain to `ca_pem` and name `server_name`, or `host` when empty |
+| `.TlsSystem { server_name }` | The same, trusting the certificate authorities of this machine |
 
-No setting skips verification. The system's root store is not used: give the CA
-certificate. Client certificates are not supported.
+No setting skips verification. Client certificates are not supported.
 
 The application chooses the TLS code by the layer it provides:
 
@@ -70,6 +70,12 @@ On the server, set `SSLServerPort`, `SSLCertificate` and `SSLPrivateKey` under
 | `prepare`, `run`, `drop_statement` | Run one statement many times |
 | `begin`, `commit`, `rollback` | Transactions; isolation is repeatable read |
 
+## Timeouts
+
+`timeout_ms` (30 s unless set, 0 for none) is the longest one call may wait for
+the server: `connect`, a statement with all its rows, `commit` and so on. Raise
+it for large results. Looking up a host name is not covered.
+
 ## Passwords
 
 The server says which form it wants, and the client sends that one.
@@ -93,12 +99,12 @@ The last two are refused over `.Plain` unless `allow_cleartext_password` is set.
 
 ## Limits
 
-- IP addresses and `localhost` only; no host name lookup.
 - Long values too large to come inline arrive as `Value.Long` and cannot be read.
 - IRI values arrive as numbers; RDF boxed values are refused and close the
   connection, so SPARQL results are not usable yet.
-- One result set per statement; no cancel.
-- `timeout_ms` bounds each wait for the server, not a whole call.
+- A procedure that returns more than one result set gives an error, after it has
+  run. Procedure return values and output parameters are not returned.
+- No cancel.
 
 ## Test
 

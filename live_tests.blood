@@ -21,7 +21,7 @@ priv fn first(r: ResultSet) -> Value {
     r.rows[0u64][0u64].clone()
 }
 
-priv fn drop_table(mut c: Conn, name: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+priv fn drop_table(mut c: Conn, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     try { let _ = c.query("DROP TABLE ".concat(name), [])? } catch { e => { let _d = dbg(e) } }
 }
 
@@ -29,12 +29,12 @@ priv fn code_of(e: Error) -> str {
     match e { Error.Server { code, .. } => code.clone(), _ => "not a server error".concat("") }
 }
 
-priv fn failed_with(mut c: Conn, sql: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+priv fn failed_with(mut c: Conn, sql: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     try { let _ = c.query(sql, [])?; "no error".concat("") } catch { e => code_of(e) }
 }
 
 /// login, parameters, and a refused password
-priv fn login_and_parameters() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+priv fn login_and_parameters() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
         if config(30000u64, TextMode.Unicode) is .Some(cfg) {
             let c: Conn = connect(cfg)?
             defer c.close()
@@ -55,7 +55,7 @@ priv fn login_and_parameters() needs { std.sys.Net, std.sys.Poll, std.sys.Clock,
 }
 
 /// every batch boundary, row limits and prepared statements
-priv fn batches_and_statements() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+priv fn batches_and_statements() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
         if config(60000u64, TextMode.Unicode) is .Some(cfg) {
             let c: Conn = connect(cfg)?
             defer c.close()
@@ -94,7 +94,7 @@ priv fn batches_and_statements() needs { std.sys.Net, std.sys.Poll, std.sys.Cloc
 }
 
 /// types, long values and text literals
-priv fn types_and_literals() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+priv fn types_and_literals() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
         if config(30000u64, TextMode.Unicode) is .Some(cfg) {
             let c: Conn = connect(cfg)?
             defer c.close()
@@ -137,7 +137,7 @@ priv fn types_and_literals() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, s
 }
 
 /// transactions and errors
-priv fn transactions_and_errors() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+priv fn transactions_and_errors() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
         if config(30000u64, TextMode.Unicode) is .Some(cfg) {
             let c: Conn = connect(cfg)?
             defer c.close()
@@ -177,7 +177,7 @@ priv fn transactions_and_errors() needs { std.sys.Net, std.sys.Poll, std.sys.Clo
 }
 
 /// a slow reply times out and the connection is then closed
-priv fn timeout() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+priv fn timeout() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
         if config(1500u64, TextMode.Unicode) is .Some(cfg) {
             let c: Conn = connect(cfg)?
             defer c.close()
@@ -189,7 +189,7 @@ priv fn timeout() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Rand
 }
 
 /// A long value too big to come inline must not put the stream out of step.
-priv fn big_long_value() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+priv fn big_long_value() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
     if config(30000u64, TextMode.Unicode) is .Some(cfg) {
         let c: Conn = connect(cfg)?
         defer c.close()
@@ -206,7 +206,72 @@ priv fn big_long_value() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.s
     }
 }
 
-priv fn mode_outcome(cfg: Config) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+/// A host name is looked up; `localhost.` is not the special case `localhost`.
+priv fn host_names() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+    if config(8000u64, TextMode.Unicode) is .Some(cfg) {
+        let named: Config = cfg.clone()
+        named.host = "localhost.".concat("")
+        assert mode_outcome(named) == "connected"
+        let unknown: Config = cfg.clone()
+        unknown.host = "no-such-host.invalid".concat("")
+        assert std.text.contains(dbg(mode_outcome(unknown)), "cannot resolve")
+    }
+}
+
+/// Rows arrive in batches a second apart: no single wait is long, the call is.
+priv fn whole_call_timeout() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+    if config(30000u64, TextMode.Unicode) is .Some(cfg) {
+        let c: Conn = connect(cfg)?
+        defer c.close()
+        try { let _ = c.query("DROP PROCEDURE DB.DBA.blood_slow", [])? } catch { _e => () }
+        let _ = c.query("CREATE PROCEDURE DB.DBA.blood_slow () { declare n, i integer; result_names(n); for (i := 1; i <= 300; i := i + 1) { if (mod(i, 100) = 0) delay(1); result(i); } }", [])?
+        assert c.query("DB.DBA.blood_slow()", [])?.rows.len() == 300u64
+    }
+    if config(2500u64, TextMode.Unicode) is .Some(cfg) {
+        let c: Conn = connect(cfg)?
+        defer c.close()
+        let timed_out: bool = try { let _ = c.query("DB.DBA.blood_slow()", [])?; false } catch { e => e is Error.Timeout }
+        assert timed_out && !c.is_alive()
+    }
+}
+
+priv fn procedure(mut c: Conn, name: str, body: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    try { let _ = c.query("DROP PROCEDURE ".concat(name), [])? } catch { _e => () }
+    let _ = c.query("CREATE PROCEDURE ".concat(name).concat(" () { ").concat(body).concat(" }"), [])?
+}
+
+priv fn called(mut c: Conn, query: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    try {
+        let r: ResultSet = c.query(query, [])?
+        "rows ".concat(std.text.show(r.rows.len())).concat(", columns ").concat(std.text.show(r.columns.len()))
+    } catch { e => std.text.show(e) }
+}
+
+/// Procedure calls end differently from queries, and may return several sets.
+priv fn procedures() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+    if config(8000u64, TextMode.Unicode) is .Some(cfg) {
+        let c: Conn = connect(cfg)?
+        defer c.close()
+        procedure(mut c, "DB.DBA.blood_none", "return 1;")?
+        assert dbg(called(mut c, "DB.DBA.blood_none()")) == "rows 0, columns 0"
+        procedure(mut c, "DB.DBA.blood_one", "declare a integer; result_names(a); result(1); result(2);")?
+        assert dbg(called(mut c, "DB.DBA.blood_one()")) == "rows 2, columns 1"
+        procedure(mut c, "DB.DBA.blood_two", "declare a, i integer; result_names(a); for (i := 0; i < 150; i := i + 1) result(i); end_result(); declare b, d varchar; result_names(b, d); for (i := 0; i < 150; i := i + 1) result('x', 'y');")?
+        assert std.text.contains(dbg(called(mut c, "DB.DBA.blood_two()")), "more than one result set")
+        let prepared: Statement = c.prepare("DB.DBA.blood_two()")?
+        assert try { let _ = c.run(prepared, [])?; false } catch { e => e is Error.Usage(_) }
+        c.drop_statement(move prepared)?
+        // A set that is closed, with nothing after it, is still one set.
+        procedure(mut c, "DB.DBA.blood_end", "declare a, i integer; result_names(a); for (i := 0; i < 250; i := i + 1) result(i); end_result();")?
+        assert dbg(called(mut c, "DB.DBA.blood_end()")) == "rows 250, columns 1"
+        // Dropping a procedure is answered like a call to one.
+        assert dbg(called(mut c, "DROP PROCEDURE DB.DBA.blood_end")) == "rows 0, columns 0"
+        // The connection stays in step.
+        assert first(c.query("SELECT 1", [])?) == Value.Int(1)
+    }
+}
+
+priv fn mode_outcome(cfg: Config) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } {
     try {
         let c: Conn = connect(cfg)?
         c.close()
@@ -217,7 +282,7 @@ priv fn mode_outcome(cfg: Config) -> str needs { std.sys.Net, std.sys.Poll, std.
 /// One test, so the live cases run one after another: in parallel their table
 /// creation and drops deadlock each other.
 test "live: suite" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Snapshot, tls.Disabled } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Env.Snapshot, tls.Disabled } {
         try {
             let _ = dbg("login_and_parameters".concat(""))
             login_and_parameters()?
@@ -230,6 +295,9 @@ test "live: suite" {
             let _ = dbg("timeout".concat(""))
             timeout()?
             big_long_value()?
+            host_names()?
+            whole_call_timeout()?
+            procedures()?
         } catch { e => { let _e = dbg(e)
             assert false } }
     }
@@ -239,7 +307,7 @@ test "live: suite" {
 /// to 1 (as is) or 2 (scrambled) under `[Client]`. Runs only when
 /// VIRT_TEST_PASSWORD_PORT names its port.
 test "live: a server that asks for a readable password" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Snapshot, tls.Disabled } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Env.Snapshot, tls.Disabled } {
         let port: str = std.sys.Env.var_non_empty("VIRT_TEST_PASSWORD_PORT") ?? "".concat("")
         if port.len() > 0u64 {
             let number: u64 = try { std.num.parse_u64(port)? } catch {

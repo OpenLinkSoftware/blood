@@ -22,7 +22,7 @@ priv fn settings(port: u16, move security: Security) -> Config needs { std.sys.E
 
 priv fn secured(ca: str, name: str) -> Security { Security.Tls { ca_pem: ca.concat(""), server_name: name.concat("") } }
 
-priv fn outcome(cfg: Config) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+priv fn outcome(cfg: Config) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } {
     try {
         let c: Conn = connect(cfg)?
         c.close()
@@ -30,7 +30,7 @@ priv fn outcome(cfg: Config) -> str needs { std.sys.Net, std.sys.Poll, std.sys.C
     } catch { e => std.text.show(e) }
 }
 
-priv fn traffic(port: u16, ca: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+priv fn traffic(port: u16, ca: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
     let c: Conn = connect(settings(port, secured(ca, "")))?
     defer c.close()
     let r: ResultSet = c.query("SELECT ?, 0", [Param.Text("héllo 日本 🩸".concat(""))])?
@@ -50,8 +50,33 @@ priv fn traffic(port: u16, ca: str) needs { std.sys.Net, std.sys.Poll, std.sys.C
     assert c.query("SELECT 1", [])?.rows.len() == 1u64
 }
 
+/// Stands in for the machine's root store.
+priv layer FixedRoots(pem: str): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(pem)
+        std.sys.RootSource.Pem { bytes: move bytes }
+    }
+}
+
+test "live: tls against the system root store" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.Env.Snapshot, tls.Unaudited } {
+        if env("VIRT_TEST_TLS_PORT").len() > 0u64 {
+            let port: u16 = port_of("VIRT_TEST_TLS_PORT")
+            let system: Security = Security.TlsSystem { server_name: "".concat("") }
+            // The test CA is not one this machine trusts.
+            provide { std.sys.TlsRoots.Live } {
+                assert std.text.contains(dbg(outcome(settings(port, system.clone()))), "Error.Cert")
+            }
+            provide { FixedRoots(env("VIRT_TEST_CA_PEM")) } {
+                assert dbg(outcome(settings(port, system.clone()))) == "connected"
+            }
+        }
+    }
+}
+
 test "live: tls" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Snapshot, tls.Unaudited } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Env.Snapshot, tls.Unaudited } {
         if env("VIRT_TEST_TLS_PORT").len() > 0u64 {
             let port: u16 = port_of("VIRT_TEST_TLS_PORT")
             let plain: u16 = port_of("VIRT_TEST_PORT")

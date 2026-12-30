@@ -53,9 +53,12 @@ priv fn check_params(query: str, params: u64) fails { Error } {
 const QA_ROW: i64 = 1
 const QA_ERROR: i64 = 3
 const QA_COMPILED: i64 = 4
+const QA_PROC_RETURN: i64 = 6
 const QA_ROWS_AFFECTED: i64 = 7
 const QA_LOGIN: i64 = 9
 const QA_ROW_LAST: i64 = 13
+/// The statement kind a procedure call is compiled to.
+const QT_PROC_CALL: i64 = 2
 
 /// How the connection is protected. There is no default: plain text has to be
 /// asked for.
@@ -67,16 +70,19 @@ pub enum Security {
     /// certificate in `ca_pem` and name `server_name`, or `host` when that is
     /// empty. Verification cannot be turned off.
     Tls { ca_pem: str, server_name: str },
+    /// As `Tls`, but trusting the certificate authorities of this machine.
+    TlsSystem { server_name: str },
 }
 
 pub struct Config {
-    /// An IP address, or "localhost". Host names are not resolved yet.
+    /// An IP address or a host name.
     pub host: str,
     pub port: u16 = 1111u16,
     pub user: str,
     pub password: str,
     pub security: Security,
-    /// The longest to wait for the server at any one point. 0 waits forever.
+    /// The longest one call may spend waiting for the server: `connect`, a
+    /// statement with all its rows, `commit` and so on. 0 waits forever.
     pub timeout_ms: u64 = 30000u64,
     pub text_mode: TextMode = TextMode.Unicode,
     /// A server may ask for the password as it is, or scrambled, which anyone
@@ -124,6 +130,8 @@ pub linear struct Conn {
     priv isolation: i64,
     priv text_mode: TextMode,
     priv timeout_ms: u64,
+    /// When the current call gives up, on the monotonic clock. 0 is never.
+    priv deadline: u64,
     priv version: str,
 }
 
@@ -142,6 +150,23 @@ priv fn wait_limit(timeout_ms: u64) -> Option<u64> {
     if timeout_ms == 0u64 { Option<u64>.None } else { Option<u64>.Some { value: timeout_ms * 1_000_000u64 } }
 }
 
+priv fn deadline_after(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    if timeout_ms == 0u64 { 0u64 } else { std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, 1_000_000u64)) }
+}
+
+/// Milliseconds left before `deadline`, rounded up; 0 when there is none.
+priv fn left_ms(deadline: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    if deadline == 0u64 { return 0u64 }
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline { fail Error.Timeout }
+    (deadline - now) / 1_000_000u64 + 1u64
+}
+
+/// Start the time allowed for one call.
+priv fn arm(mut c: Conn) needs { std.sys.Clock } {
+    c.deadline = deadline_after(c.timeout_ms)
+}
+
 /// Wait until the socket is ready for `want`.
 priv fn ready(mut poll: std.sys.Poller, fd: std.os.BorrowedFd, want: std.sys.Interest, timeout_ms: u64) needs { std.sys.Poll } fails { Error } {
     let events: Vec<std.sys.PollEvent> = Vec.new<std.sys.PollEvent>()
@@ -157,12 +182,12 @@ priv fn ready(mut poll: std.sys.Poller, fd: std.os.BorrowedFd, want: std.sys.Int
 
 /// Put the socket back after a call had it. What was there is only the `Gone`
 /// placeholder, which is consumed like any other link.
-priv fn put_link(mut c: Conn, move link: Link) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+priv fn put_link(mut c: Conn, move link: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let old: Link = std.mem.replace(mut c.link, move link)
     close_link(move old)
 }
 
-priv fn send(mut c: Conn, b: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+priv fn send(mut c: Conn, b: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     if c.dead { fail Error.Closed }
     let link: Link = std.mem.replace(mut c.link, Link.Gone)
     let problem: Option<Error> = Option<Error>.None
@@ -176,7 +201,7 @@ priv fn send(mut c: Conn, b: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll,
             put_link(mut c, Link.Bare(move fd))
         },
         .Secure(stream) => {
-            let (back, failed) = tls_send(move stream, mut c.poll, b.view_of(), c.timeout_ms)
+            let (back, failed) = tls_send(move stream, mut c.poll, b.view_of(), c.deadline)
             problem = failed
             put_link(mut c, Link.Secure(move back))
         },
@@ -186,13 +211,16 @@ priv fn send(mut c: Conn, b: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll,
 }
 
 /// Wait for bytes and add them to the buffer.
-priv fn receive(mut c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+priv fn receive(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    // Also when bytes keep arriving, so that no wait is ever needed.
+    let late: bool = try { let _ = left_ms(c.deadline)?; false } catch { _e => true }
+    if late { broken(mut c, Error.Timeout)? }
     let link: Link = std.mem.replace(mut c.link, Link.Gone)
     let problem: Option<Error> = Option<Error>.None
     match move link {
         .Bare(fd) => {
             let got: Result<(), Error> = try {
-                ready(mut c.poll, fd.borrow(), std.sys.Interest.of(.Readable), c.timeout_ms)?
+                ready(mut c.poll, fd.borrow(), std.sys.Interest.of(.Readable), left_ms(c.deadline)?)?
                 let n: Result<u64, str> = try {
                     .Ok(std.sys.Net.recv_upto(fd, mut c.inbuf, 65536u64)?)
                 } catch { e => .Err(std.text.show(e)) }
@@ -206,7 +234,7 @@ priv fn receive(mut c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails 
             put_link(mut c, Link.Bare(move fd))
         },
         .Secure(stream) => {
-            let (back, failed) = tls_receive(move stream, mut c.poll, mut c.inbuf, c.timeout_ms)
+            let (back, failed) = tls_receive(move stream, mut c.poll, mut c.inbuf, c.deadline)
             problem = failed
             put_link(mut c, Link.Secure(move back))
         },
@@ -216,7 +244,7 @@ priv fn receive(mut c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails 
 }
 
 /// The next whole message.
-priv fn message(mut c: Conn) -> Node needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+priv fn message(mut c: Conn) -> Node needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     if c.dead { fail Error.Closed }
     loop {
         let at: Cursor = Cursor { at: 0u64 }
@@ -278,7 +306,7 @@ priv fn value_of(n: Node) -> Value fails { Error } {
 
 /// The result part of the next reply to request `wanted`. Late replies to
 /// earlier requests are dropped.
-priv fn answer(mut c: Conn, wanted: i64) -> Node needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+priv fn answer(mut c: Conn, wanted: i64) -> Node needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     loop {
         let m: Node = message(mut c)?
         if number(item(m, 1u64)?) == wanted { return item(m, 2u64)? }
@@ -301,7 +329,7 @@ priv fn take_number(mut c: Conn) -> i64 {
 
 // ---- connecting ----
 
-priv fn handshake(mut c: Conn, cfg: Config) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+priv fn handshake(mut c: Conn, cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     let n: i64 = take_number(mut c)
     let b = request(n, "caller_identification", 1u64)
     put_nil(mut b)
@@ -366,26 +394,55 @@ priv fn handshake(mut c: Conn, cfg: Config) needs { std.sys.Net, std.sys.Poll, t
     c.version = text_of(item(first, 2u64)?)
 }
 
-/// Open a connection and log in.
-pub fn connect(cfg: Config) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
-    let addr: std.sys.SocketAddr = if cfg.host == "localhost" {
-        std.sys.SocketAddr.localhost(cfg.port)
-    } else {
-        try { std.sys.SocketAddr.parse_ip(cfg.host, cfg.port)? } catch {
-            std.Malformed { .. } => fail Error.Usage("host must be an IP address or localhost".concat("")),
-        }
+/// The addresses `host` stands for.
+priv fn addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Error } {
+    let out: Vec<std.sys.SocketAddr> = Vec.new<std.sys.SocketAddr>()
+    if host == "localhost" {
+        out.push(std.sys.SocketAddr.localhost(port))
+        return out
     }
-    let poll: std.sys.Poller = try { std.sys.Poll.open()? } catch { e => fail Error.Io(std.text.show(e)) }
-    let wait: Option<std.os.Timespec> = if cfg.timeout_ms == 0u64 {
+    let literal: Option<std.sys.SocketAddr> = try { Option<std.sys.SocketAddr>.Some { value: std.sys.SocketAddr.parse_ip(host, port)? } } catch {
+        std.Malformed { .. } => Option<std.sys.SocketAddr>.None,
+    }
+    if literal is .Some(addr) {
+        out.push(addr)
+        return out
+    }
+    let found: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { e => fail Error.Io("cannot resolve the host: ".concat(std.text.show(e))) }
+    for i in 0u64..found.len() {
+        try { out.push(std.sys.SocketAddr.parse_ip(found[i], port)?) } catch { std.Malformed { .. } => () }
+    }
+    if out.len() == 0u64 { fail Error.Io("the host has no usable address".concat("")) }
+    out
+}
+
+/// Connect to the first address that answers, from `i` on.
+priv fn dial(addrs: [std.sys.SocketAddr], i: u64, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let ms: u64 = left_ms(deadline)?
+    let wait: Option<std.os.Timespec> = if ms == 0u64 {
         Option<std.os.Timespec>.None
     } else {
-        Option<std.os.Timespec>.Some { value: std.os.Timespec { sec: (cfg.timeout_ms / 1000u64).to_i64(), nsec: ((cfg.timeout_ms % 1000u64) * 1_000_000u64).to_i64() } }
+        Option<std.os.Timespec>.Some { value: std.os.Timespec { sec: (ms / 1000u64).to_i64(), nsec: ((ms % 1000u64) * 1_000_000u64).to_i64() } }
     }
-    let fd: std.os.Fd = try { std.sys.Net.connect(addr, wait)? } catch { e => fail Error.Io(std.text.show(e)) }
-    let link: Link = open_link(move fd, mut poll, cfg)?
+    try { std.sys.Net.connect(addrs[i], wait)? } catch {
+        e => {
+            if i + 1u64 >= addrs.len() { fail Error.Io(std.text.show(e)) }
+            dial(addrs, i + 1u64, deadline)?
+        },
+    }
+}
+
+/// Open a connection and log in. Looking up a host name is not covered by
+/// `timeout_ms`; the system's resolver has its own limits.
+pub fn connect(cfg: Config) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let addrs: Vec<std.sys.SocketAddr> = addresses(cfg.host, cfg.port)?
+    let deadline: u64 = deadline_after(cfg.timeout_ms)
+    let poll: std.sys.Poller = try { std.sys.Poll.open()? } catch { e => fail Error.Io(std.text.show(e)) }
+    let fd: std.os.Fd = dial(addrs.view_of(), 0u64, deadline)?
+    let link: Link = open_link(move fd, mut poll, cfg, deadline)?
     let c: Conn = Conn {
         link: move link, poll: move poll, inbuf: std.bytes.Bytes.new(), next: 1, dead: false, manual: false, failed: false, isolation: 4,
-        text_mode: cfg.text_mode, timeout_ms: cfg.timeout_ms, version: "".concat(""),
+        text_mode: cfg.text_mode, timeout_ms: cfg.timeout_ms, deadline, version: "".concat(""),
     }
     let failed: Option<Error> = try {
         handshake(mut c, cfg)?
@@ -399,7 +456,7 @@ pub fn connect(cfg: Config) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.C
     c
 }
 
-priv fn Conn.shut(move c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+priv fn Conn.shut(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let Conn { link, poll, .. } = move c
     let p: std.sys.Poller = move poll
     std.sys.Poll.close(mut p) ?? ()
@@ -408,7 +465,7 @@ priv fn Conn.shut(move c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
 
 /// Roll back an open transaction, as far as the server can still be reached,
 /// and close.
-pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     if c.manual && !c.dead {
         try { c.rollback()? } catch { _e => () }
     }
@@ -455,7 +512,13 @@ priv fn columns_of(body: Node) -> Vec<Column> fails { Error } {
     out
 }
 
-priv fn free_statement(mut c: Conn, id: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+/// Whether a `QA_COMPILED` reply describes a procedure call.
+priv fn calls_procedure(body: Node) -> bool fails { Error } {
+    let meta: Node = item(body, 1u64)?
+    length(meta) > 1u64 && number(item(meta, 1u64)?) == QT_PROC_CALL
+}
+
+priv fn free_statement(mut c: Conn, id: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     let n: i64 = take_number(mut c)
     let b = request(n, "FRST", 2u64)
     put_narrow(mut b, id)
@@ -464,9 +527,18 @@ priv fn free_statement(mut c: Conn, id: str) needs { std.sys.Net, std.sys.Poll, 
     let _done: Node = answer(mut c, n)?
 }
 
+/// FTCH: ask for what follows in request `n` of statement `id`.
+priv fn fetch(mut c: Conn, id: str, n: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let more: i64 = take_number(mut c)
+    let f = request(more, "FTCH", 2u64)
+    put_narrow(mut f, id)
+    put_int(mut f, n)
+    send(mut c, f)?
+}
+
 /// EXEC: [id, sql or nil, cursor name, [parameters], nil, options], then
 /// collect rows, fetching batch after batch.
-priv fn execute(mut c: Conn, id: str, query: Option<str>, params: [Param], max_rows: u64) -> ResultSet needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+priv fn execute(mut c: Conn, id: str, query: Option<str>, params: [Param], max_rows: u64) -> ResultSet needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     if c.failed { fail Error.Aborted }
     let n: i64 = take_number(mut c)
     let b = request(n, "EXEC", 6u64)
@@ -485,53 +557,79 @@ priv fn execute(mut c: Conn, id: str, query: Option<str>, params: [Param], max_r
 
     let out: ResultSet = ResultSet { columns: Vec.new<Column>(), rows: Vec.new<Vec<Value>>(), affected: Option<i64>.None, truncated: false }
     let in_batch: u64 = 0u64
+    // A procedure may return several result sets; only one can be given back.
+    let first_done: bool = false
+    let extra: bool = false
+    let procedure: bool = false
     loop {
         let body: Node = item(answer(mut c, n)?, 0u64)?
         // A bare number ends the result; nil means another result follows.
-        if body is .Int(_) { break }
-        if body is .Nil { continue }
+        // In a procedure call a number ends one set only: the next is fetched,
+        // until the return value ends the call.
+        if body is .Int(_) {
+            if !procedure { break }
+            first_done = true
+            in_batch = 0u64
+            fetch(mut c, id, n)?
+            continue
+        }
+        if body is .Nil {
+            first_done = first_done || out.columns.len() > 0u64 || out.rows.len() > 0u64
+            continue
+        }
         let kind: i64 = number(item(body, 0u64)?)
         if kind == QA_ERROR {
             if c.manual { c.failed = true }
             fail server_error(body)?
         }
-        if kind == QA_COMPILED { out.columns = columns_of(body)? }
+        // A procedure call ends with its return value, not with a number.
+        if kind == QA_PROC_RETURN { break }
+        if first_done && (kind == QA_COMPILED || kind == QA_ROW || kind == QA_ROW_LAST) { extra = true }
+        if kind == QA_COMPILED {
+            procedure = calls_procedure(body)?
+            if !extra { out.columns = columns_of(body)? }
+        }
         if kind == QA_ROWS_AFFECTED {
             out.affected = Option<i64>.Some { value: number(item(body, 1u64)?) }
             break
         }
         if kind == QA_ROW || kind == QA_ROW_LAST {
-            if max_rows > 0u64 && out.rows.len() == max_rows {
-                out.truncated = true
-                break
+            // Rows of a further set are read, to reach the end, and dropped.
+            if !extra {
+                if max_rows > 0u64 && out.rows.len() == max_rows {
+                    out.truncated = true
+                    break
+                }
+                let row: Vec<Value> = Vec.new<Value>()
+                for i in 1u64..length(body) { row.push(value_of(item(body, i)?)?) }
+                out.rows.push(move row)
             }
-            let row: Vec<Value> = Vec.new<Value>()
-            for i in 1u64..length(body) { row.push(value_of(item(body, i)?)?) }
-            out.rows.push(move row)
             in_batch += 1u64
             if kind == QA_ROW_LAST || in_batch == PREFETCH {
                 in_batch = 0u64
-                let more: i64 = take_number(mut c)
-                let f = request(more, "FTCH", 2u64)
-                put_narrow(mut f, id)
-                put_int(mut f, n)
-                send(mut c, f)?
+                fetch(mut c, id, n)?
             }
         }
     }
+    if extra { fail Error.Usage("the statement returned more than one result set".concat("")) }
     out
 }
 
 /// Run one statement and collect at most `max_rows` rows (0 is no limit).
-pub fn Conn.query_limited(mut c: Conn, query: str, params: [Param], max_rows: u64) -> ResultSet needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+pub fn Conn.query_limited(mut c: Conn, query: str, params: [Param], max_rows: u64) -> ResultSet needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     check_params(query, params.len())?
     check_schema_change(c.manual, query)?
+    arm(mut c)
     let id: str = "q".concat(std.text.show(c.next))
     let got: Result<ResultSet, Error> = try {
         .Ok(execute(mut c, id, Option<str>.Some { value: query.clone() }, params, max_rows)?)
     } catch { e => .Err(e) }
     // The server keeps a statement until told otherwise, also one that failed.
-    if !c.dead { free_statement(mut c, id)? }
+    if !c.dead {
+        // Its own time, so that a result already in hand is not thrown away.
+        arm(mut c)
+        free_statement(mut c, id)?
+    }
     match move got {
         .Ok(r) => r,
         .Err(e) => fail e,
@@ -539,14 +637,15 @@ pub fn Conn.query_limited(mut c: Conn, query: str, params: [Param], max_rows: u6
 }
 
 /// Run one statement.
-pub fn Conn.query(mut c: Conn, query: str, params: [Param]) -> ResultSet needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+pub fn Conn.query(mut c: Conn, query: str, params: [Param]) -> ResultSet needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     c.query_limited(query, params, 0u64)?
 }
 
-pub fn Conn.prepare(mut c: Conn, query: str) -> Statement needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+pub fn Conn.prepare(mut c: Conn, query: str) -> Statement needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     check_params(query, 0u64)?
     check_schema_change(c.manual, query)?
     if c.failed { fail Error.Aborted }
+    arm(mut c)
     let n: i64 = take_number(mut c)
     let id: str = "p".concat(std.text.show(n))
     let b = request(n, "PREP", 4u64)
@@ -567,14 +666,16 @@ pub fn Conn.prepare(mut c: Conn, query: str) -> Statement needs { std.sys.Net, s
     Statement { id, columns }
 }
 
-pub fn Conn.run(mut c: Conn, st: Statement, params: [Param]) -> ResultSet needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+pub fn Conn.run(mut c: Conn, st: Statement, params: [Param]) -> ResultSet needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     check_params("", params.len())?
+    arm(mut c)
     let out: ResultSet = execute(mut c, st.id, Option<str>.None, params, 0u64)?
     if out.columns.len() == 0u64 { out.columns = st.columns.clone() }
     out
 }
 
-pub fn Conn.drop_statement(mut c: Conn, move st: Statement) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+pub fn Conn.drop_statement(mut c: Conn, move st: Statement) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    arm(mut c)
     free_statement(mut c, st.id)?
 }
 
@@ -594,13 +695,14 @@ pub fn Conn.begin_serializable(mut c: Conn) fails { Error } {
     c.isolation = 8
 }
 
-priv fn end_transaction(mut c: Conn, how: i64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+priv fn end_transaction(mut c: Conn, how: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     if !c.manual { fail Error.Usage("no transaction is open".concat("")) }
     if c.failed && how == 0 {
         // Never report a commit of work the server may have thrown away.
         end_transaction(mut c, 1)?
         fail Error.Aborted
     }
+    arm(mut c)
     let n: i64 = take_number(mut c)
     let b = request(n, "TRXC", 2u64)
     put_int(mut b, how)
@@ -615,6 +717,6 @@ priv fn end_transaction(mut c: Conn, how: i64) needs { std.sys.Net, std.sys.Poll
     if first is .Arr(_) { fail server_error(first)? }
 }
 
-pub fn Conn.commit(mut c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } { end_transaction(mut c, 0)? }
+pub fn Conn.commit(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } { end_transaction(mut c, 0)? }
 
-pub fn Conn.rollback(mut c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } { end_transaction(mut c, 1)? }
+pub fn Conn.rollback(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } { end_transaction(mut c, 1)? }
