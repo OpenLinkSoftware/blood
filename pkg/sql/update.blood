@@ -385,7 +385,7 @@ priv fn update_build_for(
     let caps: DialectCaps = dialect.caps()
     if has_returning && !caps.has_returning { fail Error.Usage }
     if u.has_default && !caps.has_set_default { fail Error.Usage }
-    if u.has_upper && dialect is Dialect.Sqlite | Dialect.Mysql | Dialect.Duckdb {
+    if u.has_upper && dialect is Dialect.Sqlite | Dialect.Mysql | Dialect.Duckdb | Dialect.Virtuoso {
         let sn: u64 = u.sets.len()
         if sn <= 16u64 {
             for i in 0u64..sn {

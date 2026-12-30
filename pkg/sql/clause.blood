@@ -317,17 +317,19 @@ pub enum Nulls {
 /// not supported by MySQL.
 @inline
 pub fn order<C: Column>(col: C, dir: Dir, nulls: Nulls) -> Query {
-    let suffix: str = match dir {
-        Dir.Asc => match nulls {
-            Nulls.First => " ASC NULLS FIRST",
-            Nulls.Last => " ASC NULLS LAST",
-        },
-        Dir.Desc => match nulls {
-            Nulls.First => " DESC NULLS FIRST",
-            Nulls.Last => " DESC NULLS LAST",
-        },
+    let desc: bool = match dir {
+        Dir.Asc => false,
+        Dir.Desc => true,
     }
-    suffix_op(col, suffix)
+    let nulls_last: bool = match nulls {
+        Nulls.First => false,
+        Nulls.Last => true,
+    }
+    let b: QueryBuilder = begin(1u64, 0u64)
+    builder_mark_order_start(mut b)
+    b.col(col)
+    builder_mark_order_end(mut b, desc, nulls_last)
+    b.finish()
 }
 
 /// Build an ascending ordering item defaulting to explicit `NULLS LAST` for cross-dialect

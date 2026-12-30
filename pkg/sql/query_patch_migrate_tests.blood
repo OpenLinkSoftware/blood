@@ -611,7 +611,7 @@ priv fn assert_where_frag_cases(
         u.set("title", sql.text("x"))?
         u.where_query(sql.frag(cases[i].1))?
         let prefix = match dialect {
-            .Sqlite => r#"UPDATE "items" SET "title" = ? WHERE "#,
+            .Sqlite | .Virtuoso => r#"UPDATE "items" SET "title" = ? WHERE "#,
             .Postgres | .Duckdb => r#"UPDATE "items" SET "title" = $1 WHERE "#,
             .Mysql => "UPDATE `items` SET `title` = ? WHERE ",
         }

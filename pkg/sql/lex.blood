@@ -345,6 +345,11 @@ priv fn span_syntax_for(dialect: Dialect) -> SpanSyntax {
             dash_needs_ws: false, hash_comment: false, stop_on_cr: false,
             nested_block: false, dollar_quote: false,
         },
+        .Virtuoso => SpanSyntax {
+            quote_escape: .Backslash, backtick: false, bracket: false,
+            dash_needs_ws: false, hash_comment: false, stop_on_cr: true,
+            nested_block: false, dollar_quote: false,
+        },
         .Mysql => SpanSyntax {
             quote_escape: .Backslash, backtick: true, bracket: false,
             dash_needs_ws: true, hash_comment: true, stop_on_cr: false,

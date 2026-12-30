@@ -8,6 +8,8 @@ pub enum Dialect {
     Postgres,
     Mysql,
     Duckdb,
+    /// OpenLink Virtuoso. Placeholders are `?`; no `RETURNING`, no savepoints.
+    Virtuoso,
 }
 
 /// Static capability flags and syntax defaults for a SQL dialect.
@@ -71,6 +73,17 @@ pub fn Dialect.caps(d: Dialect) -> DialectCaps {
             has_on_conflict: true,
             nulls_first_on_asc: false,
             has_set_default: true,
+        },
+        Dialect.Virtuoso => DialectCaps {
+            dialect: Dialect.Virtuoso,
+            dollar_params: false,
+            quote_byte: 34u8,
+            max_bind_params: 1_000u64,
+            has_returning: false,
+            has_any_array: false,
+            has_on_conflict: false,
+            nulls_first_on_asc: true,
+            has_set_default: false,
         },
     }
 }

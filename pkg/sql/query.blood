@@ -9,6 +9,10 @@ priv enum QueryHole {
     Ident { cut: u64, name: str },
     GuardStart { cut: u64 },
     GuardEnd { cut: u64 },
+    /// Around the expression of an ordering item, whose direction and `NULL`
+    /// placement are written for the dialect at render time.
+    OrderStart { cut: u64 },
+    OrderEnd { cut: u64, desc: bool, nulls_last: bool },
 }
 
 @inline
@@ -16,6 +20,7 @@ priv fn hole_cut(h: QueryHole) -> u64 {
     match h {
         QueryHole.Val { cut, .. } | QueryHole.Ident { cut, .. } => cut,
         QueryHole.GuardStart { cut } | QueryHole.GuardEnd { cut } => cut,
+        QueryHole.OrderStart { cut } | QueryHole.OrderEnd { cut, .. } => cut,
     }
 }
 
@@ -26,6 +31,8 @@ priv fn clone_hole_at(h: QueryHole, cut: u64) -> QueryHole {
         QueryHole.Ident { name, .. } => QueryHole.Ident { cut, name: name.clone() },
         QueryHole.GuardStart { .. } => QueryHole.GuardStart { cut },
         QueryHole.GuardEnd { .. } => QueryHole.GuardEnd { cut },
+        QueryHole.OrderStart { .. } => QueryHole.OrderStart { cut },
+        QueryHole.OrderEnd { desc, nulls_last, .. } => QueryHole.OrderEnd { cut, desc, nulls_last },
     }
 }
 
@@ -220,6 +227,44 @@ priv fn builder_mark_dynamic(mut b: QueryBuilder) {
 priv fn builder_mark_guard_start(mut b: QueryBuilder) {
     if b.err is Option.Some { .. } { return }
     b.holes.push(QueryHole.GuardStart { cut: b.sql.len() })
+}
+
+priv fn builder_mark_order_start(mut b: QueryBuilder) {
+    if b.err is Option.Some { .. } { return }
+    b.holes.push(QueryHole.OrderStart { cut: b.sql.len() })
+}
+
+priv fn builder_mark_order_end(mut b: QueryBuilder, desc: bool, nulls_last: bool) {
+    if b.err is Option.Some { .. } { return }
+    b.holes.push(QueryHole.OrderEnd { cut: b.sql.len(), desc, nulls_last })
+}
+
+/// Finish an ordering item whose expression starts at byte `start` of `buf`.
+/// Returns true when the expression was written twice, so its parameters must be
+/// bound twice.
+priv fn render_order(mut buf: str, start: u64, desc: bool, nulls_last: bool, dialect: Dialect) -> bool fails { Error } {
+    let direction: str = if desc { " DESC" } else { " ASC" }
+    if !(dialect is Dialect.Virtuoso) {
+        std.text.push(mut buf, direction)
+        std.text.push(mut buf, if nulls_last { " NULLS LAST" } else { " NULLS FIRST" })
+        return false
+    }
+    // Virtuoso has no `NULLS` clause and sorts NULL as the smallest value, which
+    // already is NULLS FIRST ascending and NULLS LAST descending.
+    if desc == nulls_last {
+        std.text.push(mut buf, direction)
+        return false
+    }
+    if start > buf.len() { fail Error.Usage }
+    let expression: str = "".concat(buf[start..buf.len()])
+    let head: str = "".concat(buf[0u64..start])
+    buf = head
+    std.text.push(mut buf, "CASE WHEN ")
+    std.text.push(mut buf, expression)
+    std.text.push(mut buf, if nulls_last { " IS NULL THEN 1 ELSE 0 END, " } else { " IS NULL THEN 0 ELSE 1 END, " })
+    std.text.push(mut buf, expression)
+    std.text.push(mut buf, direction)
+    true
 }
 
 priv fn builder_mark_guard_end(mut b: QueryBuilder) {
@@ -484,6 +529,9 @@ priv fn peek_next_rendered_byte(q: Query, hole_idx: u64, cut: u64, dialect: Dial
             .Val { .. } => return (true, if dialect.caps().dollar_params { '$' } else { '?' }),
             .Ident { .. } => return (true, dialect.caps().quote_byte),
             QueryHole.GuardStart { .. } | QueryHole.GuardEnd { .. } => cursor += 1u64,
+            QueryHole.OrderStart { .. } => cursor += 1u64,
+            // The suffix starts with a space.
+            QueryHole.OrderEnd { .. } => return (true, 32u8),
         }
     }
     if cut < q.sql.len() { (true, std.text.byte(q.sql, cut)) } else { (false, 0u8) }
@@ -584,11 +632,29 @@ pub fn Query.build(q: Query, dialect: Dialect) -> (str, Vec<Val>) fails { Error 
     let idx: u64 = 1u64
     let scan: GuardScan = guard_scan_new(dialect, 0u64)
     let peek_cursor: u64 = 0u64
+    let order_at: u64 = 0u64
+    let order_args: u64 = 0u64
     for i in 0u64..n {
         let cut: u64 = hole_cut(q.holes[i])
         if cut < prev || cut > sql_len { fail Error.Usage }
         if cut > prev { push_str_slice(mut buf, q.sql, prev, cut) }
         match q.holes[i] {
+            QueryHole.OrderStart { .. } => {
+                order_at = buf.len()
+                order_args = args.len()
+            },
+            QueryHole.OrderEnd { desc, nulls_last, .. } => {
+                // A guard already scanned past the start would be left misaligned.
+                if scan.pos > order_at && dialect is Dialect.Virtuoso && desc != nulls_last { fail Error.Usage }
+                if render_order(mut buf, order_at, desc, nulls_last, dialect)? {
+                    let end: u64 = args.len()
+                    for k in order_args..end {
+                        let again: Val = clone_val_fast(args[k])
+                        args.push(move again)
+                        idx += 1u64
+                    }
+                }
+            },
             QueryHole.Val { val, .. } => {
                 if idx == 0u64 { fail Error.Usage }
                 push_placeholder(dialect, mut buf, idx)
@@ -623,11 +689,27 @@ priv fn qb_push_query(mut qb: QueryBuf, q: Query) fails { Error } {
     let frag_start: u64 = qb.buf.len()
     let scan: GuardScan = guard_scan_new(qb.dialect, frag_start)
     let peek_cursor: u64 = 0u64
+    let order_at: u64 = 0u64
+    let order_args: u64 = 0u64
     for i in 0u64..n {
         let cut: u64 = hole_cut(q.holes[i])
         if cut < prev || cut > sql_len { fail Error.Usage }
         if cut > prev { push_str_slice(mut qb.buf, q.sql, prev, cut) }
         match q.holes[i] {
+            QueryHole.OrderStart { .. } => {
+                order_at = qb.buf.len()
+                order_args = qb.args.len()
+            },
+            QueryHole.OrderEnd { desc, nulls_last, .. } => {
+                if scan.pos > order_at && qb.dialect is Dialect.Virtuoso && desc != nulls_last { fail Error.Usage }
+                if render_order(mut qb.buf, order_at, desc, nulls_last, qb.dialect)? {
+                    let end: u64 = qb.args.len()
+                    for k in order_args..end {
+                        let again: Val = clone_val_fast(qb.args[k])
+                        qb_push_val_bare(mut qb, move again)?
+                    }
+                }
+            },
             QueryHole.Val { val, .. } => qb_push_val(mut qb, clone_val_fast(val))?,
             QueryHole.Ident { name, .. } => push_ident_raw(qb.dialect, mut qb.buf, name),
             QueryHole.GuardStart { .. } => guard_scan_enter(mut scan, qb.buf)?,

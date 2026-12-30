@@ -892,3 +892,9 @@ pub layer InTx(tx_id: u64): Db needs { Db } {
         in_tx_savepoint_handle(tx_id, state, child_tx_id, op, seq, SavepointRoute.Managed)?
     }
 }
+
+/// True when the call is running under an `InTx` layer, where `begin` would mean
+/// a savepoint.
+priv fn inside_in_tx() -> bool needs { Db } {
+    Db.in_tx_signal(InTxSignal.AllocSeq) is Option.Some { .. }
+}

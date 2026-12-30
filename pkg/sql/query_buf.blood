@@ -212,6 +212,14 @@ priv fn qb_push_val(mut q: QueryBuf, move v: Val) fails { Error } {
     q.args.push(move v)
 }
 
+/// Bind `v` to a placeholder already present in the buffer. Only for dialects
+/// whose placeholder is a bare `?`.
+priv fn qb_push_val_bare(mut q: QueryBuf, move v: Val) fails { Error } {
+    let (_idx, after) = next_param_index(q.next_param)?
+    q.next_param = after
+    q.args.push(move v)
+}
+
 /// Atomically append `prefix`, the next dialect placeholder, and bind `v`.
 /// Fails with `Error.Usage` without mutating `q` if the parameter index would overflow.
 priv fn qb_push_bound(mut q: QueryBuf, prefix: str, move v: Val) fails { Error } {

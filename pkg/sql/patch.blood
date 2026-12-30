@@ -190,6 +190,58 @@ pub fn sql.internal.apply_patch_field<F: PatchField>(
     PatchField.apply_field(field, mut up, col, not_null)?
 }
 
+/// For a dialect with no `RETURNING`: update, then read the row back by its
+/// primary key, both in one transaction.
+priv fn patch_then_read(
+    tx: TxScope,
+    mut up: Update,
+    table: str,
+    id_col: str,
+    move id_val: Val,
+    cols: [str],
+) -> Rows needs { Db } fails { Error } {
+    // Changing the key would leave nothing to read the row back by.
+    for i in 0u64..up.sets.len() {
+        if std.text.eq_ignore_ascii_case(up.sets[i].col, id_col) { fail Error.Usage }
+    }
+    let key: Val = id_val.clone()
+    up.wheres.push(WhereItem.Eq { col: id_col.clone(), val: move id_val })
+    up.returning = ReturningMode.None
+    let (write, params) = update_build_for(up, Db.dialect(), Option.None)?
+    let dialect: Dialect = Db.dialect()
+    let read: str = "SELECT ".concat("")
+    for i in 0u64..cols.len() {
+        if i > 0u64 { std.text.push(mut read, ", ") }
+        push_ident_raw(dialect, mut read, cols[i])
+    }
+    std.text.push(mut read, " FROM ")
+    push_ident_raw(dialect, mut read, table)
+    std.text.push(mut read, " WHERE ")
+    push_ident_raw(dialect, mut read, id_col)
+    std.text.push(mut read, " = ?")
+    let read_params: Vec<Val> = [move key]
+
+    // A caller's transaction, or `InTx`, already makes the two statements one.
+    let own: bool = tx is TxScope.Auto && !inside_in_tx()
+    let tx_id: u64 = if own { Db.begin(TxMode.Immediate)? } else { 0u64 }
+    let done: bool = !own
+    defer {
+        if !done { let _ = (try Db.rollback(tx_id)).ok() }
+    }
+    let scope: TxScope = if own { TxScope.In(tx_id) } else { tx }
+    let changed: i64 = db_run_exec(scope, write, params.view_of(), update_stmt_id(up, write))?
+    let rows: Rows = if changed == 0 {
+        Rows { columns: Vec.new<str>(), items: Vec.new<Record>() }
+    } else {
+        db_run_rows(scope, BatchKind.Query, read, read_params.view_of(), stmt_id_for_sql(read))?
+    }
+    if own {
+        Db.commit(tx_id)?
+        done = true
+    }
+    rows
+}
+
 priv fn patch_run_rows<T: Table + Row, P: Patch, I: ToVal>(
     tx: TxScope,
     id: I,
@@ -241,9 +293,13 @@ priv fn patch_run_rows<T: Table + Row, P: Patch, I: ToVal>(
         let (s, params) = qb_finish(move q)
         return db_run_rows(tx, BatchKind.Query, s, params.view_of(), update_stmt_id(up, s))?
     }
+    let dialect_now: Dialect = Db.dialect()
+    if dialect_now is Dialect.Virtuoso {
+        return patch_then_read(tx, mut up, table, id_col, move id_val, cols.view_of())?
+    }
     up.wheres.push(WhereItem.Eq { col: id_col, val: move id_val })
     up.returning = ReturningMode.None
-    let (s, params) = update_build_for(up, Db.dialect(), Option.Some { value: cols.view_of() })?
+    let (s, params) = update_build_for(up, dialect_now, Option.Some { value: cols.view_of() })?
     db_run_rows(tx, BatchKind.Returning, s, params.view_of(), update_stmt_id(up, s))?
 }
 

@@ -183,12 +183,23 @@ priv fn col_kind_dialect_sql(dialect: Dialect, k: ColSqlKind) -> str {
             _ => col_kind_canonical_sql(k),
         },
         Dialect.Mysql | Dialect.Duckdb => col_kind_canonical_sql(k),
+        Dialect.Virtuoso => match k {
+            ColSqlKind.Int32 => "INTEGER",
+            ColSqlKind.Int64 => "BIGINT",
+            ColSqlKind.Float32 => "REAL",
+            ColSqlKind.Float64 => "DOUBLE PRECISION",
+            // No BOOLEAN type; 0 and 1 decode as bool.
+            ColSqlKind.Bool => "SMALLINT",
+            ColSqlKind.Text | ColSqlKind.Custom => "NVARCHAR",
+            ColSqlKind.Blob => "VARBINARY",
+        },
     }
 }
 
 priv fn build_create_table_sql(dialect: Dialect, table: str, cols: Vec<PlannedCol>) -> str {
     let buf: str = std.text.with_capacity(64u64 + cols.len() * 32u64)
-    std.text.push(mut buf, "CREATE TABLE IF NOT EXISTS ")
+    // Virtuoso takes `IF NOT EXISTS` after the column list.
+    std.text.push(mut buf, if dialect is Dialect.Virtuoso { "CREATE TABLE " } else { "CREATE TABLE IF NOT EXISTS " })
     push_ident_raw(dialect, mut buf, table)
     std.text.push(mut buf, " (")
     for i in 0u64..cols.len() {
@@ -211,6 +222,7 @@ priv fn build_create_table_sql(dialect: Dialect, table: str, cols: Vec<PlannedCo
         }
     }
     std.text.push_byte(mut buf, 41u8)
+    if dialect is Dialect.Virtuoso { std.text.push(mut buf, " IF NOT EXISTS") }
     buf
 }
 
@@ -634,15 +646,18 @@ priv fn emit_table_bodies(
     let ddl_pg = std.meta.str_lit(mut b, build_create_table_sql(Dialect.Postgres, table_name, plan.planned))
     let ddl_my = std.meta.str_lit(mut b, build_create_table_sql(Dialect.Mysql, table_name, plan.planned))
     let ddl_dk = std.meta.str_lit(mut b, build_create_table_sql(Dialect.Duckdb, table_name, plan.planned))
+    let ddl_vt = std.meta.str_lit(mut b, build_create_table_sql(Dialect.Virtuoso, table_name, plan.planned))
     let pat_sq = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.dialect, variant: "Sqlite", fields: Vec.new<std.meta.PatField>() })
     let pat_pg = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.dialect, variant: "Postgres", fields: Vec.new<std.meta.PatField>() })
     let pat_my = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.dialect, variant: "Mysql", fields: Vec.new<std.meta.PatField>() })
     let pat_dk = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.dialect, variant: "Duckdb", fields: Vec.new<std.meta.PatField>() })
+    let pat_vt = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.dialect, variant: "Virtuoso", fields: Vec.new<std.meta.PatField>() })
     let arm_sq = std.meta.arm(mut b, pat_sq, ddl_sq)
     let arm_pg = std.meta.arm(mut b, pat_pg, ddl_pg)
     let arm_my = std.meta.arm(mut b, pat_my, ddl_my)
     let arm_dk = std.meta.arm(mut b, pat_dk, ddl_dk)
-    let arms: Vec<std.meta.MatchArm> = [arm_sq, arm_pg, arm_my, arm_dk]
+    let arm_vt = std.meta.arm(mut b, pat_vt, ddl_vt)
+    let arms: Vec<std.meta.MatchArm> = [arm_sq, arm_pg, arm_my, arm_dk, arm_vt]
     let create_sql_body: std.meta.Expr = quote { match $p0 { ..$arms } }
 
     let target_ty = types.target_ty

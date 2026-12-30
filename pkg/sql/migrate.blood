@@ -151,7 +151,7 @@ priv enum SplitMode {
 priv fn initial_split_mode(dialect: Dialect) -> SplitMode {
     match dialect {
         .Sqlite | .Postgres => .StmtStart,
-        .Mysql | .Duckdb => .Normal,
+        .Mysql | .Duckdb | .Virtuoso => .Normal,
     }
 }
 
@@ -256,7 +256,7 @@ priv fn advance_split_word(mode: SplitMode, word: view str, dialect: Dialect) ->
             } else {
                 pg_create_target(word)
             },
-            .Mysql | .Duckdb => .Normal,
+            .Mysql | .Duckdb | .Virtuoso => .Normal,
         },
         .AfterCreateTemp => if std.text.eq_ignore_ascii_case(word, "TRIGGER") {
             trigger_header_start()
@@ -388,6 +388,13 @@ priv fn advance_split_punct(mode: SplitMode, b: u8) -> SplitMode {
         .Normal | .StmtStart | .AfterCreate | .AfterCreateTemp | .AfterCreateOr
             | .AfterCreateOrReplace => .Normal,
     }
+}
+
+/// The statements of `script`, split on top-level `;` under `dialect`'s quoting
+/// and comment rules, for adapters that can only run one at a time. Procedure
+/// bodies with inner `;` are not recognised.
+pub fn sql.internal.split_statements(script: str, dialect: Dialect) -> Vec<str> fails { Error } {
+    split_sql_statements(script, migrate_span_syntax(dialect), dialect)?
 }
 
 /// Split `script` on top-level `;` outside dialect-specific lexical spans: `'...'` (including
@@ -674,7 +681,7 @@ priv fn create_migrations_table(dialect: Dialect) needs { Db } fails { Error } {
     let ddl: str = match dialect {
         Dialect.Sqlite => "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL)",
         Dialect.Postgres | Dialect.Duckdb => "CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL)",
-        Dialect.Mysql => fail Error.Usage,
+        Dialect.Mysql | Dialect.Virtuoso => fail Error.Usage,
     }
     let _ = db_run_exec(TxScope.Auto, ddl, [], 0u64)?
 }
@@ -828,7 +835,7 @@ pub fn migrate(migrations: [Migration]) -> u64 needs { Db } fails { Error } {
     let dialect: Dialect = Db.dialect()
     // MySQL DDL triggers an implicit commit, so a failing later statement would leave earlier
     // schema changes applied without a schema_migrations row.
-    if dialect is Dialect.Mysql { fail Error.Usage }
+    if dialect is Dialect.Mysql | Dialect.Virtuoso { fail Error.Usage }
     let prepared: Vec<PreparedMigration> = prepare_migrations(migrations, dialect)?
     create_migrations_table(dialect)?
     let applied: AppliedState = load_applied_migrations()?

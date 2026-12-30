@@ -33,7 +33,7 @@ priv fn bulk_in_max_binds(dialect: Dialect, ncols: u64) -> u64 {
             }
             if budget < SQLITE_IN_MAX_IDS { budget } else { SQLITE_IN_MAX_IDS }
         },
-        Dialect.Postgres | Dialect.Mysql | Dialect.Duckdb => bind_cap,
+        Dialect.Postgres | Dialect.Mysql | Dialect.Duckdb | Dialect.Virtuoso => bind_cap,
     }
     if cap < bind_cap { cap } else { bind_cap }
 }
@@ -214,10 +214,13 @@ priv fn begin_insert_plan(
     let cap = dialect.caps().max_bind_params
     let limit = if max_binds is .Some(mb) { std.num.min(cap, mb) } else { cap }
     if ncols > limit { fail .Usage }
-    let rows_per_chunk = limit / ncols
+    // Virtuoso has no multi-row `VALUES`.
+    let rows_per_chunk = if dialect is .Virtuoso { 1u64 } else { limit / ncols }
     let first_count = std.num.min(row_count, rows_per_chunk)
     let prefix = bulk_format_insert_prefix(dialect, table, cols)
-    let scope: TxScope = if row_count > rows_per_chunk { .In(Db.begin(.Immediate)?) } else { .Auto }
+    // Under `InTx` the enclosing transaction already covers every chunk.
+    let own: bool = row_count > rows_per_chunk && !(dialect is .Virtuoso && inside_in_tx())
+    let scope: TxScope = if own { .In(Db.begin(.Immediate)?) } else { .Auto }
     let params = Vec.with_capacity<Val>(first_count * ncols)
     let plan = InsertPlan { dialect, ncols, prefix, stmt: "", stmt_count: 0, params, total: 0 }
     .Some((move plan, rows_per_chunk, scope))
