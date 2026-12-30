@@ -39,11 +39,6 @@ statement cache.
 | Table column types | `bool` is `SMALLINT`, `str` is `NVARCHAR`, bytes are `VARBINARY` |
 | Unsupported values | `sql.Ext` and long values not sent inline |
 
-## Text
-
-Use `NVARCHAR` columns and `N'…'` literals. See `pkg/virtuoso` for the
-`VARCHAR` behaviour.
-
 ## Test
 
     VIRT_TEST_PORT=12111 VIRT_TEST_PASSWORD=... blood test pkg/sql/virtuoso
