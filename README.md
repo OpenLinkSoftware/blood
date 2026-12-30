@@ -83,7 +83,8 @@ The quad table holds numbers in place of IRIs and most literals. The client asks
 the server for what they stand for, 64 to a request, so `SELECT S, O FROM
 DB.DBA.RDF_QUAD` gives IRIs and literals. For large results
 `SELECT id_to_iri(S), __ro2sq(O)` saves those requests. A number that stands for
-nothing stays one (`Value.IriId`); inside a transaction it is an error.
+nothing stays one (`Value.IriId`); inside a transaction Virtuoso 8 makes it an
+error.
 
 | Virtuoso value | Arrives as |
 |---|---|
@@ -147,5 +148,8 @@ Run one at a time against a server; parallel table creation deadlocks.
 
 ## Tested
 
-Against commercial Virtuoso 08.03.3335 on macOS arm64, with Blood `dev` at
-`0e6cc81e` and compiler `v0.0.28`. Not tested against the open-source server.
+On macOS arm64, with Blood `dev` at `0e6cc81e` and compiler `v0.0.28`, against:
+
+- Virtuoso Open Source 7.2.18-dev (07.20.3243), built from `develop/7` at
+  `d166f17`
+- commercial Virtuoso 08.03.3335
