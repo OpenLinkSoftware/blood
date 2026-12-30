@@ -144,6 +144,10 @@ The password test needs `VIRT_TEST_PASSWORD_PORT`: a server with
 The TLS test also needs `VIRT_TEST_TLS_PORT`, `VIRT_TEST_CA_PEM` and
 `VIRT_TEST_OTHER_CA_PEM` (a CA that did not sign the server's certificate).
 
+The DBpedia test runs when `VIRT_TEST_DBPEDIA=1` is also set. It asks the server
+for Spike Lee's films with SPASQL: SPARQL as a statement, then as a table inside
+SQL. The server fetches them from dbpedia.org, so it needs internet access.
+
 Run one at a time against a server; parallel table creation deadlocks.
 
 ## Tested

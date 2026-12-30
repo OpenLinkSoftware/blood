@@ -1,0 +1,53 @@
+/// SPASQL over the network: films directed by Spike Lee, from DBpedia. Runs only
+/// when VIRT_TEST_DBPEDIA is set, beside VIRT_TEST_PORT and VIRT_TEST_PASSWORD,
+/// because the server must be able to reach dbpedia.org. It writes nothing.
+namespace virtuoso
+
+/// The server sends what is inside `SERVICE` to DBpedia and joins the answer here.
+const SPIKE_LEE_FILMS: str = "SPARQL
+    PREFIX dbo: <http://dbpedia.org/ontology/>
+    PREFIX dbr: <http://dbpedia.org/resource/>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    SELECT DISTINCT ?film ?title
+    WHERE {
+        SERVICE <https://dbpedia.org/sparql> {
+            ?film a dbo:Film ; dbo:director dbr:Spike_Lee ; rdfs:label ?title .
+            FILTER (lang(?title) = 'en')
+        }
+    }"
+
+priv fn plain_text(v: Value) -> str {
+    match v { Value.Text(t) => t.clone(), Value.Literal { text, .. } => text.clone(), _ => "".concat("") }
+}
+
+priv fn spike_lee_films(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.test.Asserts } fails { Error } {
+    let c: Conn = connect(cfg)?
+    defer c.close()
+
+    // SPARQL sent as a statement of its own.
+    let films: ResultSet = c.query(SPIKE_LEE_FILMS.concat(" ORDER BY ?title"), [])?
+    let titles: Vec<str> = Vec.new<str>()
+    for i in 0u64..films.rows.len() {
+        assert std.text.starts_with(plain_text(films.rows[i][0u64]), "http://dbpedia.org/resource/")
+        titles.push(dbg(plain_text(films.rows[i][1u64])))
+    }
+    assert titles.len() >= 10u64
+    assert titles.contains("Do the Right Thing".concat("")) && titles.contains("Inside Man".concat(""))
+
+    // The same SPARQL as a table inside SQL, with an SQL parameter.
+    let sql: str = "SELECT f.film, CAST (f.title AS VARCHAR) FROM (".concat(SPIKE_LEE_FILMS).concat(") AS f WHERE CAST (f.title AS VARCHAR) LIKE ?")
+    let found: ResultSet = c.query(sql, [Param.Text("Do the Right%".concat(""))])?
+    assert found.rows.len() == 1u64
+    assert found.rows[0u64][0u64] == Value.Text("http://dbpedia.org/resource/Do_the_Right_Thing".concat(""))
+}
+
+test "live: Spike Lee films from DBpedia" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Env.Snapshot, tls.Disabled } {
+        if std.sys.Env.var_non_empty("VIRT_TEST_DBPEDIA") is .Some(_) {
+            if config(60000u64, TextMode.Unicode) is .Some(cfg) {
+                try { spike_lee_films(cfg)? } catch { e => { let _e = dbg(e)
+                        assert false } }
+            }
+        }
+    }
+}
