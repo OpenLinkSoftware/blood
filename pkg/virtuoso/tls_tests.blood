@@ -1,0 +1,84 @@
+/// TLS against a running server. Nothing happens unless VIRT_TEST_TLS_PORT is
+/// set. Also needs VIRT_TEST_PORT (the plain port), VIRT_TEST_PASSWORD,
+/// VIRT_TEST_CA_PEM (the server certificate's CA) and VIRT_TEST_OTHER_CA_PEM.
+namespace virtuoso
+
+priv fn env(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name) ?? "".concat("")
+}
+
+priv fn port_of(name: str) -> u16 needs { std.sys.Env } {
+    let text: str = env(name)
+    let number: u64 = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    number.to_u16()
+}
+
+priv fn settings(port: u16, move security: Security) -> Config needs { std.sys.Env } {
+    Config { host: "localhost".concat(""), port, user: "dba".concat(""), password: env("VIRT_TEST_PASSWORD"), security, timeout_ms: 8000u64 }
+}
+
+priv fn secured(ca: str, name: str) -> Security { Security.Tls { ca_pem: ca.concat(""), server_name: name.concat("") } }
+
+priv fn outcome(cfg: Config) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    try {
+        let c: Conn = connect(cfg)?
+        c.close()
+        "connected".concat("")
+    } catch { e => std.text.show(e) }
+}
+
+priv fn traffic(port: u16, ca: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+    let c: Conn = connect(settings(port, secured(ca, "")))?
+    defer c.close()
+    let r: ResultSet = c.query("SELECT ?, 0", [Param.Text("héllo 日本 🩸".concat(""))])?
+    assert r.rows[0u64][0u64] == Value.Text("héllo 日本 🩸".concat(""))
+    // Many TLS records in each direction, in one message.
+    let big: str = "".concat("")
+    for _i in 0..10000 { big = big.concat("abcdefghijklmnopqrst") }
+    let back: ResultSet = c.query("SELECT ?, length(?)", [Param.Text(big.clone()), Param.Text(big.clone())])?
+    assert back.rows[0u64][1u64] == Value.Int(200000)
+    let echoed: u64 = match back.rows[0u64][0u64] { Value.Text(t) => { assert t == big
+            t.len() }, _ => 0u64 }
+    let _e = dbg(echoed)
+    let many: ResultSet = c.query("SELECT TOP 1500 KEY_ID FROM DB.DBA.SYS_KEYS, DB.DBA.SYS_COLS", [])?
+    assert many.rows.len() == 1500u64
+    c.begin()?
+    c.rollback()?
+    assert c.query("SELECT 1", [])?.rows.len() == 1u64
+}
+
+test "live: tls" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Snapshot, tls.Unaudited } {
+        if env("VIRT_TEST_TLS_PORT").len() > 0u64 {
+            let port: u16 = port_of("VIRT_TEST_TLS_PORT")
+            let plain: u16 = port_of("VIRT_TEST_PORT")
+            let ca: str = env("VIRT_TEST_CA_PEM")
+            let other: str = env("VIRT_TEST_OTHER_CA_PEM")
+            try { traffic(port, ca)? } catch { e => { let _x = dbg(e)
+                    assert false } }
+
+            // An address is checked against the certificate's addresses.
+            let by_address: Config = Config { host: "127.0.0.1".concat(""), port, user: "dba".concat(""), password: env("VIRT_TEST_PASSWORD"), security: secured(ca, "") }
+            assert dbg(outcome(by_address)) == "connected"
+
+            // Each of these must be refused.
+            let wrong_ca: str = dbg(outcome(settings(port, secured(other, ""))))
+            // Refused by the chain check itself, not for an unreadable file.
+            assert std.text.contains(wrong_ca, "Error.Cert")
+            let wrong_name: str = dbg(outcome(settings(port, secured(ca, "db.example.com"))))
+            assert std.text.contains(wrong_name, "Tls")
+            let no_ca: str = dbg(outcome(settings(port, secured("not a certificate", ""))))
+            assert std.text.contains(no_ca, "Tls")
+            let tls_to_plain: str = dbg(outcome(settings(plain, secured(ca, ""))))
+            assert tls_to_plain != "connected"
+            let plain_to_tls: str = dbg(outcome(settings(port, Security.Plain)))
+            assert plain_to_tls != "connected"
+
+            // The server is still well after all that.
+            assert outcome(settings(port, secured(ca, ""))) == "connected"
+        }
+    }
+}

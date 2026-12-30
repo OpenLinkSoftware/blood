@@ -1,0 +1,228 @@
+/// Tests against a running server. Each does nothing unless VIRT_TEST_PORT is
+/// set. Set VIRT_TEST_PASSWORD too, and use a disposable database: they create
+/// and drop `DB.DBA.blood_*` tables as `dba`.
+namespace virtuoso
+
+priv fn config(timeout_ms: u64, mode: TextMode) -> Option<Config> needs { std.sys.Env } {
+    let port: str = std.sys.Env.var_non_empty("VIRT_TEST_PORT") ?? "".concat("")
+    if port.len() == 0u64 { return Option<Config>.None }
+    let number: u64 = try { std.num.parse_u64(port)? } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    let password: str = std.sys.Env.var_non_empty("VIRT_TEST_PASSWORD") ?? "".concat("")
+    Option<Config>.Some { value: Config { host: "localhost".concat(""), port: number.to_u16(), user: "dba".concat(""), password, security: .Plain, timeout_ms, text_mode: mode } }
+}
+
+priv fn text(s: str) -> Param { Param.Text(s.concat("")) }
+
+priv fn first(r: ResultSet) -> Value {
+    if r.rows.len() == 0u64 || r.rows[0u64].len() == 0u64 { return Value.Null }
+    r.rows[0u64][0u64].clone()
+}
+
+priv fn drop_table(mut c: Conn, name: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    try { let _ = c.query("DROP TABLE ".concat(name), [])? } catch { e => { let _d = dbg(e) } }
+}
+
+priv fn code_of(e: Error) -> str {
+    match e { Error.Server { code, .. } => code.clone(), _ => "not a server error".concat("") }
+}
+
+priv fn failed_with(mut c: Conn, sql: str) -> str needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    try { let _ = c.query(sql, [])?; "no error".concat("") } catch { e => code_of(e) }
+}
+
+/// login, parameters, and a refused password
+priv fn login_and_parameters() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+        if config(30000u64, TextMode.Unicode) is .Some(cfg) {
+            let c: Conn = connect(cfg)?
+            defer c.close()
+            assert c.server_version().len() > 0u64
+            let r: ResultSet = c.query("SELECT ? + 1, ?", [Param.Int(41), text("héllo — 日本語 🩸")])?
+            assert r.rows[0u64][0u64] == Value.Int(42)
+            assert r.rows[0u64][1u64] == Value.Text("héllo — 日本語 🩸".concat(""))
+            assert r.columns.len() == 2u64
+            let z: ResultSet = c.query("SELECT ?, 0, NULL, ''", [Param.Int(0)])?
+            assert z.rows[0u64][0u64] == Value.Int(0) && z.rows[0u64][1u64] == Value.Int(0)
+            assert z.rows[0u64][2u64] == Value.Null
+            assert z.rows[0u64][3u64] == Value.Text("".concat(""))
+
+            let bad: Config = Config { host: "localhost".concat(""), port: cfg.port, user: "dba".concat(""), password: "certainly-wrong".concat(""), security: .Plain }
+            let refused: bool = try { let x: Conn = connect(bad)?; x.close(); false } catch { e => e is Error.Login }
+            assert refused
+        }
+}
+
+/// every batch boundary, row limits and prepared statements
+priv fn batches_and_statements() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+        if config(60000u64, TextMode.Unicode) is .Some(cfg) {
+            let c: Conn = connect(cfg)?
+            defer c.close()
+            drop_table(mut c, "DB.DBA.blood_n")
+            let _ = c.query("CREATE TABLE DB.DBA.blood_n (n INTEGER PRIMARY KEY)", [])?
+            let ins: Statement = c.prepare("INSERT INTO DB.DBA.blood_n VALUES (?)")?
+            for i: i64 in 1..=350 {
+                let r: ResultSet = c.run(ins, [Param.Int(i)])?
+                assert r.affected == Option<i64>.Some { value: 1 }
+            }
+            c.drop_statement(move ins)?
+            let again: Statement = c.prepare("SELECT n FROM DB.DBA.blood_n WHERE n = ?")?
+            let one: ResultSet = c.run(again, [Param.Int(9)])?
+            assert one.columns.len() == 1u64 && one.columns[0u64].name == "n" && first(one) == Value.Int(9)
+            c.drop_statement(move again)?
+            for limit: i64 in [0i64, 1, 99, 100, 101, 199, 200, 201, 300, 350] {
+                let r: ResultSet = c.query("SELECT n FROM DB.DBA.blood_n WHERE n <= ? ORDER BY n", [Param.Int(limit)])?
+                assert r.rows.len() == std.i64.to_u64(limit) && !r.truncated
+            }
+            for cap: u64 in [1u64, 100u64, 101u64, 349u64] {
+                let r: ResultSet = c.query_limited("SELECT n FROM DB.DBA.blood_n", [], cap)?
+                assert r.rows.len() == cap && r.truncated
+            }
+            let all: ResultSet = c.query_limited("SELECT n FROM DB.DBA.blood_n", [], 350u64)?
+            assert all.rows.len() == 350u64 && !all.truncated
+            let up: ResultSet = c.query("UPDATE DB.DBA.blood_n SET n = n WHERE n <= 7", [])?
+            assert up.affected == Option<i64>.Some { value: 7 }
+            // Statements are freed, so many in a row do not pile up.
+            for i: i64 in 0..2000 {
+                let r: ResultSet = c.query("SELECT ?", [Param.Int(i)])?
+                if first(r) != Value.Int(i) { let _a = dbg(i)
+                    let _b = dbg(r.clone()) }
+                assert first(r) == Value.Int(i)
+            }
+        }
+}
+
+/// types, long values and text literals
+priv fn types_and_literals() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+        if config(30000u64, TextMode.Unicode) is .Some(cfg) {
+            let c: Conn = connect(cfg)?
+            defer c.close()
+            drop_table(mut c, "DB.DBA.blood_t")
+            let _ = c.query("CREATE TABLE DB.DBA.blood_t (id INTEGER PRIMARY KEY, big BIGINT, d DOUBLE PRECISION, r REAL, n DECIMAL(20,4), w NVARCHAR(4000), bin VARBINARY(1000), dt DATETIME, z VARCHAR(10), lv LONG VARCHAR)", [])?
+            let long_text: str = "".concat("")
+            for _i in 0..100 { long_text = long_text.concat("é日🩸-") }
+            let bytes: Vec<u8> = Vec.new<u8>()
+            for i in 0u64..600u64 { bytes.push((i % 256u64).to_u8()) }
+            let _ = c.query("INSERT INTO DB.DBA.blood_t VALUES (1, ?, ?, 2.5e0, -0.05, ?, ?, stringdate('2026-12-23 13:45:09.123456'), ?, ?)",
+                [Param.Int(9007199254740993), Param.Float(3.5), Param.Text(long_text.clone()), Param.Bytes(bytes.clone()), Param.Null, text("long one")])?
+            let r: ResultSet = c.query("SELECT big, d, r, n, w, bin, dt, z, lv, id FROM DB.DBA.blood_t", [])?
+            assert r.rows[0u64][0u64] == Value.Int(9007199254740993)
+            assert r.rows[0u64][1u64] == Value.Float(3.5)
+            assert r.rows[0u64][2u64] == Value.Float(2.5)
+            assert r.rows[0u64][3u64] == Value.Decimal("-0.0500".concat("")) || r.rows[0u64][3u64] == Value.Decimal("-0.05".concat(""))
+            assert r.rows[0u64][4u64] == Value.Text(long_text.clone())
+            assert r.rows[0u64][5u64] == Value.Bytes(bytes.clone())
+            let stamp: str = match r.rows[0u64][6u64] { Value.DateTime(d) => d.text(), _ => "not a date".concat("") }
+            let _s = dbg(stamp.clone())
+            assert std.text.contains(stamp, "2026-12-23 13:45:09.123456")
+            assert r.rows[0u64][7u64] == Value.Null
+            let _lv = dbg(r.rows[0u64][8u64].clone())
+            // The row after a long value is still read correctly.
+            assert r.rows[0u64][9u64] == Value.Int(1)
+            let lit: ResultSet = c.query("SELECT 'héllo 日本', N'héllo 日本'", [])?
+            let _l = dbg(lit.rows[0u64][0u64].clone())
+            assert lit.rows[0u64][1u64] == Value.Text("héllo 日本".concat(""))
+            assert first(c.query("SELECT 1", [])?) == Value.Int(1)
+        }
+        if config(30000u64, TextMode.Utf8Bytes) is .Some(cfg) {
+            let c: Conn = connect(cfg)?
+            defer c.close()
+            drop_table(mut c, "DB.DBA.blood_v")
+            let _ = c.query("CREATE TABLE DB.DBA.blood_v (v VARCHAR(100))", [])?
+            let _ = c.query("INSERT INTO DB.DBA.blood_v VALUES (?)", [text("héllo 日本 🩸")])?
+            let r: ResultSet = c.query("SELECT v FROM DB.DBA.blood_v WHERE v = ?", [text("héllo 日本 🩸")])?
+            assert first(r) == Value.Text("héllo 日本 🩸".concat(""))
+        }
+}
+
+/// transactions and errors
+priv fn transactions_and_errors() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+        if config(30000u64, TextMode.Unicode) is .Some(cfg) {
+            let c: Conn = connect(cfg)?
+            defer c.close()
+            drop_table(mut c, "DB.DBA.blood_c")
+            drop_table(mut c, "DB.DBA.blood_x")
+            let _ = c.query("CREATE TABLE DB.DBA.blood_x (id INTEGER PRIMARY KEY)", [])?
+            c.begin()?
+            let _ = c.query("INSERT INTO DB.DBA.blood_x VALUES (1)", [])?
+            c.commit()?
+            c.begin()?
+            let _ = c.query("INSERT INTO DB.DBA.blood_x VALUES (2)", [])?
+            c.rollback()?
+            assert c.query("SELECT id FROM DB.DBA.blood_x", [])?.rows.len() == 1u64
+
+            assert failed_with(mut c, "INSERT INTO DB.DBA.blood_x VALUES (1)") == "SR175"
+            let _ = c.query("CREATE TABLE DB.DBA.blood_c (id INTEGER PRIMARY KEY, x INTEGER REFERENCES DB.DBA.blood_x)", [])?
+            assert failed_with(mut c, "INSERT INTO DB.DBA.blood_c VALUES (1, 777)") == "SR306"
+            assert failed_with(mut c, "SELEC 1") == "SQ074"
+            assert failed_with(mut c, "SAVEPOINT s") == "SQ074"
+            assert c.is_alive() && first(c.query("SELECT 1", [])?) == Value.Int(1)
+
+            // A duplicate key kills the transaction: nothing in it survives.
+            c.begin()?
+            let _ = c.query("INSERT INTO DB.DBA.blood_x VALUES (5)", [])?
+            assert failed_with(mut c, "INSERT INTO DB.DBA.blood_x VALUES (1)") == "SR175"
+            // Left to itself the server would report a successful commit of nothing.
+            let blocked: bool = try { let _ = c.query("INSERT INTO DB.DBA.blood_x VALUES (6)", [])?; false } catch { e => e is Error.Aborted }
+            assert blocked
+            let commit_failed: bool = try { c.commit()?; false } catch { e => e is Error.Aborted }
+            assert commit_failed && !c.in_transaction()
+            assert c.query("SELECT id FROM DB.DBA.blood_x WHERE id = 5", [])?.rows.len() == 0u64
+
+            let twice: bool = try { c.begin()?; c.begin()?; false } catch { e => e is Error.Usage(_) }
+            assert twice
+            c.rollback()?
+        }
+}
+
+/// a slow reply times out and the connection is then closed
+priv fn timeout() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+        if config(1500u64, TextMode.Unicode) is .Some(cfg) {
+            let c: Conn = connect(cfg)?
+            defer c.close()
+            let timed_out: bool = try { let _ = c.query("SELECT delay(5)", [])?; false } catch { e => e is Error.Timeout }
+            assert timed_out && !c.is_alive()
+            let closed: bool = try { let _ = c.query("SELECT 1", [])?; false } catch { e => e is Error.Closed }
+            assert closed
+        }
+}
+
+/// A long value too big to come inline must not put the stream out of step.
+priv fn big_long_value() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, tls.Tls, std.test.Asserts } fails { Error } {
+    if config(30000u64, TextMode.Unicode) is .Some(cfg) {
+        let c: Conn = connect(cfg)?
+        defer c.close()
+        drop_table(mut c, "DB.DBA.blood_l")
+        let _ = c.query("CREATE TABLE DB.DBA.blood_l (id INTEGER PRIMARY KEY, lv LONG VARCHAR, tail INTEGER)", [])?
+        let big: str = "".concat("")
+        for _i in 0..5000 { big = big.concat("abcdefghijklmnopqrst") }
+        let _ = c.query("INSERT INTO DB.DBA.blood_l VALUES (1, ?, 7)", [Param.Text(big.clone())])?
+        let r: ResultSet = c.query("SELECT lv, tail, length(lv) FROM DB.DBA.blood_l", [])?
+        let got: str = match r.rows[0u64][0u64] { Value.Long(tag) => "handle, tag ".concat(std.text.show(tag)), Value.Text(t) => "text, bytes ".concat(std.text.show(t.len())), _ => "something else".concat("") }
+        let _ = dbg(got)
+        assert r.rows[0u64][1u64] == Value.Int(7) && r.rows[0u64][2u64] == Value.Int(100000)
+        assert first(c.query("SELECT 1", [])?) == Value.Int(1)
+    }
+}
+
+/// One test, so the live cases run one after another: in parallel their table
+/// creation and drops deadlock each other.
+test "live: suite" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Snapshot, tls.Disabled } {
+        try {
+            let _ = dbg("login_and_parameters".concat(""))
+            login_and_parameters()?
+            let _ = dbg("batches_and_statements".concat(""))
+            batches_and_statements()?
+            let _ = dbg("types_and_literals".concat(""))
+            types_and_literals()?
+            let _ = dbg("transactions_and_errors".concat(""))
+            transactions_and_errors()?
+            let _ = dbg("timeout".concat(""))
+            timeout()?
+            big_long_value()?
+        } catch { e => { let _e = dbg(e)
+            assert false } }
+    }
+}
