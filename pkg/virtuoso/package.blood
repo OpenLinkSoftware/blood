@@ -4,7 +4,7 @@
 Package {
     name: "virtuoso"
     caps: [.Clock, .Fs, .Net, .Random]
-    test_caps: [.Clock, .Env, .Net, .Random]
+    test_caps: [.Clock, .Env, .Net, .Random, .Scheduler]
     deps: [
         Dep { name: "tls", caps: [.Fs] },
         Dep { name: "tls.io", caps: [.Fs, .Net] },

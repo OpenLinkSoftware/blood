@@ -80,6 +80,7 @@ On the server, set `SSLServerPort`, `SSLCertificate` and `SSLPrivateKey` under
 | `query`, `query_limited` | Run one statement; rows are collected, all or up to a limit |
 | `prepare`, `run`, `drop_statement` | Run one statement many times |
 | `execute_many` | Run one statement for many sets of parameters in one request, inside a transaction |
+| `stop_when` | Let another thread stop the running statement |
 | `begin`, `commit`, `rollback` | Transactions; isolation is repeatable read |
 
 ## Values
@@ -136,7 +137,8 @@ The last two are refused over `.Plain` unless `allow_cleartext_password` is set.
 
 - A procedure that returns more than one result set gives an error, after it has
   run. Procedure return values and output parameters are not returned.
-- No cancel.
+- `stop_when` cannot end a statement before the server looks, which a few, such as
+  `delay ()`, do only when they are done.
 
 ## Test
 

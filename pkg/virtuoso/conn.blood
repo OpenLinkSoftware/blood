@@ -148,11 +148,31 @@ pub linear struct Conn {
     priv names: Vec<RdfName>,
     /// Set while IRIs and literals are looked up, which must not start another.
     priv looking_up: bool,
+    /// Not zero when another thread wants the running statement to stop.
+    priv stop: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+    /// A statement runs that may be stopped; a commit, for one, may not.
+    priv may_stop: bool,
+    /// The server was told to stop.
+    priv stopping: bool,
 }
 
 pub fn Conn.server_version(c: Conn) -> str { c.version.clone() }
 pub fn Conn.is_alive(c: Conn) -> bool { !c.dead }
 pub fn Conn.in_transaction(c: Conn) -> bool { c.manual }
+
+/// Let another thread stop what this connection waits for. While `flag` is not
+/// zero, the running statement is ended and fails with what the server says, as
+/// a rule SQLSTATE `S1T00` or `40001`; the connection stays usable. Set it back
+/// to zero before the next statement. The server decides when it looks: most
+/// statements end at once, and a few, such as `delay ()`, only when they are done.
+pub fn Conn.stop_when(mut c: Conn, move flag: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let old = std.mem.replace(mut c.stop, .Some(move flag))
+    release_flag(move old)
+}
+
+priv fn release_flag(move flag: Option<std.sync.Shared<std.sync.Atomic<u64>>>) {
+    match move flag { .Some(f) => std.sync.Shared.release_atomic(move f), .None => () }
+}
 
 // ---- reading and writing ----
 
@@ -225,17 +245,45 @@ priv fn send(mut c: Conn, b: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll,
     if problem is .Some(why) { broken(mut c, why.clone())? }
 }
 
+/// How often a connection that can be stopped looks whether it should.
+const LOOK_NS: u64 = 100_000_000u64
+
+priv fn Conn.is_told(c: Conn) -> bool {
+    match c.stop { .Some(flag) => flag.with({ a => a.load(.Acquire) != 0u64 }), .None => false }
+}
+
 /// Wait for bytes and add them to the buffer.
 priv fn receive(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
-    // Also when bytes keep arriving, so that no wait is ever needed.
-    let late: bool = try { let _ = left_ms(c.deadline)?; false } catch { _e => true }
-    if late { broken(mut c, Error.Timeout)? }
+    loop {
+        // Also when bytes keep arriving, so that no wait is ever needed.
+        let late: bool = try { let _ = left_ms(c.deadline)?; false } catch { _e => true }
+        if late { broken(mut c, Error.Timeout)? }
+        let until: u64 = c.deadline
+        if c.may_stop && c.stop is .Some(_) && !c.stopping {
+            if c.is_told() {
+                // The answer is then a failure, which comes like any other.
+                c.stopping = true
+                send(mut c, request(0, "CANCEL", 0u64))?
+            } else {
+                let look: u64 = std.sys.Clock.now() + LOOK_NS
+                if until == 0u64 || look < until { until = look }
+            }
+        }
+        let problem: Option<Error> = receive_until(mut c, until)
+        match problem {
+            .None => return,
+            .Some(why) => if !(why is Error.Timeout) || until == c.deadline { broken(mut c, why.clone())? },
+        }
+    }
+}
+
+priv fn receive_until(mut c: Conn, until: u64) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let link: Link = std.mem.replace(mut c.link, Link.Gone)
     let problem: Option<Error> = Option<Error>.None
     match move link {
         .Bare(fd) => {
             let got: Result<(), Error> = try {
-                ready(mut c.poll, fd.borrow(), std.sys.Interest.of(.Readable), left_ms(c.deadline)?)?
+                ready(mut c.poll, fd.borrow(), std.sys.Interest.of(.Readable), left_ms(until)?)?
                 let n: Result<u64, str> = try {
                     .Ok(std.sys.Net.recv_upto(fd, mut c.inbuf, 65536u64)?)
                 } catch { e => .Err(std.text.show(e)) }
@@ -249,13 +297,13 @@ priv fn receive(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, t
             put_link(mut c, Link.Bare(move fd))
         },
         .Secure(stream) => {
-            let (back, failed) = tls_receive(move stream, mut c.poll, mut c.inbuf, c.deadline)
+            let (back, failed) = tls_receive(move stream, mut c.poll, mut c.inbuf, until)
             problem = failed
             put_link(mut c, Link.Secure(move back))
         },
         .Gone => problem = Option<Error>.Some { value: Error.Closed },
     }
-    if problem is .Some(why) { broken(mut c, why.clone())? }
+    problem
 }
 
 /// The next whole message.
@@ -477,7 +525,7 @@ pub fn connect(cfg: Config) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.C
     let link: Link = open_link(move fd, mut poll, cfg, deadline)?
     let c: Conn = Conn {
         link: move link, poll: move poll, inbuf: std.bytes.Bytes.new(), next: 1, dead: false, manual: false, failed: false, isolation: 4,
-        text_mode: cfg.text_mode, timeout_ms: cfg.timeout_ms, deadline, version: "".concat(""), names: Vec.new<RdfName>(), looking_up: false,
+        text_mode: cfg.text_mode, timeout_ms: cfg.timeout_ms, deadline, version: "".concat(""), names: Vec.new<RdfName>(), looking_up: false, stop: .None, may_stop: false, stopping: false,
     }
     let failed: Option<Error> = try {
         handshake(mut c, cfg)?
@@ -492,7 +540,8 @@ pub fn connect(cfg: Config) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.C
 }
 
 priv fn Conn.shut(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let Conn { link, poll, .. } = move c
+    let Conn { link, poll, stop, .. } = move c
+    release_flag(move stop)
     let p: std.sys.Poller = move poll
     std.sys.Poll.close(mut p) ?? ()
     close_link(move link)
@@ -924,18 +973,36 @@ pub fn Conn.query_limited(mut c: Conn, query: str, params: [Param], max_rows: u6
     arm(mut c)
     let id: str = "q".concat(std.text.show(c.next))
     let got: Result<ResultSet, Error> = try {
+        c.may_stop = true
         .Ok(execute(mut c, id, Option<str>.Some { value: query.clone() }, params, max_rows, Vec.new<Column>())?)
     } catch { e => .Err(e) }
+    c.may_stop = false
     // The server keeps a statement until told otherwise, also one that failed.
     if !c.dead {
         // Its own time, so that a result already in hand is not thrown away.
         arm(mut c)
         free_statement(mut c, id)?
+        settle(mut c)?
     }
     match move got {
         .Ok(r) => r,
         .Err(e) => fail e,
     }
+}
+
+/// A stop that came just as the statement ended would hit the next one, so
+/// something that does not matter stands in its way.
+priv fn settle(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if !c.stopping { return }
+    for _i in 0..2 {
+        if c.dead || c.manual { break }
+        arm(mut c)
+        let id: str = "s".concat(std.text.show(c.next))
+        let went: bool = try { let _ = execute(mut c, id, Option<str>.Some { value: "SELECT 1".concat("") }, [], 0u64, Vec.new<Column>())?; true } catch { _e => false }
+        if !c.dead { free_statement(mut c, id)? }
+        if went { break }
+    }
+    c.stopping = false
 }
 
 /// Run one statement.
@@ -971,8 +1038,16 @@ pub fn Conn.prepare(mut c: Conn, query: str) -> Statement needs { std.sys.Net, s
 pub fn Conn.run(mut c: Conn, st: Statement, params: [Param]) -> ResultSet needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     check_params("", params.len())?
     arm(mut c)
-    let out: ResultSet = execute(mut c, st.id, Option<str>.None, params, 0u64, st.columns.clone())?
-    out
+    let got: Result<ResultSet, Error> = try {
+        c.may_stop = true
+        .Ok(execute(mut c, st.id, Option<str>.None, params, 0u64, st.columns.clone())?)
+    } catch { e => .Err(e) }
+    c.may_stop = false
+    if !c.dead { settle(mut c)? }
+    match move got {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
 }
 
 pub fn Conn.drop_statement(mut c: Conn, move st: Statement) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {

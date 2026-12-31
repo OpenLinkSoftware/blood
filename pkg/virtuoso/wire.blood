@@ -3,6 +3,8 @@ namespace virtuoso;
 
 const DV_BLOB: u8 = 125u8
 const DV_BLOB_HANDLE: u8 = 126u8
+/// A word of the server's own, as in its settings.
+const DV_SYMBOL: u8 = 127u8
 const DV_TIMESTAMP: u8 = 128u8
 const DV_DATE: u8 = 129u8
 const DV_BLOB_BIN: u8 = 131u8
@@ -151,7 +153,7 @@ pub fn decode(src: std.bytes.Bytes, mut c: Cursor, depth: u64) -> Node fails { S
         let n: u64 = byte(src, mut c)?.to_u64()
         return Node.Narrow(blob(src, mut c, n)?)
     }
-    if tag == DV_STRING || tag == DV_C_STRING {
+    if tag == DV_STRING || tag == DV_C_STRING || tag == DV_SYMBOL {
         let n: u64 = big(src, mut c, 4u64)?
         return Node.Narrow(blob(src, mut c, n)?)
     }
