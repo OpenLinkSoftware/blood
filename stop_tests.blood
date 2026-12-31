@@ -1,0 +1,58 @@
+/// Stopping a statement from another thread. Runs when VIRT_TEST_PORT is set, and
+/// over TLS as well when VIRT_TEST_TLS_PORT and VIRT_TEST_CA_PEM are.
+namespace virtuoso
+
+const HEAVY: str = "SELECT count(*) FROM DB.DBA.SYS_COLS a, DB.DBA.SYS_COLS b, DB.DBA.SYS_COLS c WHERE a.COL_ID + b.COL_ID + c.COL_ID < 0"
+
+priv fn stopped(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks, std.test.Asserts } fails { Error } {
+    let flag = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move flag)
+    let c: Conn = connect(cfg)?
+    defer c.close()
+    c.stop_when(flag.share())
+    let heavy: Statement = c.prepare(HEAVY)?
+    for round in 0u64..3u64 {
+        flag.with({ a => a.store(0u64, .Release) })
+        let began: u64 = std.sys.Clock.now()
+        scope {
+            let hand = fork {
+                try { std.tasks.sleep(std.time.millis(600))? } catch { _e => () }
+                flag.with({ a => a.store(1u64, .Release) })
+            }
+            let failure: str = try {
+                let _ = if round == 2u64 { c.run(heavy, [])? } else { c.query(HEAVY, [])? }
+                "none".concat("")
+            } catch { e => std.text.show(e) }
+            assert std.text.contains(dbg(failure), "Error.Server")
+            std.tasks.Task.join_ok(move hand)
+        }
+        let took: u64 = (std.sys.Clock.now() - began) / 1_000_000u64
+        assert took >= 500u64 && took < 6000u64
+        // The next statement is not the one that was meant.
+        flag.with({ a => a.store(0u64, .Release) })
+        for _i in 0..3 { assert first(c.query("SELECT 7", [])?) == Value.Int(7) }
+    }
+    c.drop_statement(move heavy)?
+    // A stop that comes about when the statement is done hurts nothing either way.
+    for _i in 0..30 {
+        flag.with({ a => a.store(1u64, .Release) })
+        try { let _ = c.query("SELECT 1", [])? } catch { _e => () }
+        flag.with({ a => a.store(0u64, .Release) })
+        assert c.is_alive() && first(c.query("SELECT 8", [])?) == Value.Int(8)
+    }
+}
+
+test "live: another thread stops a statement, and the connection goes on" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Env.Snapshot, tls.Unaudited } {
+        if config(30000u64, TextMode.Unicode) is .Some(cfg) {
+            try { stopped(cfg.clone())? } catch { e => { let _e = dbg(e)
+                    assert false } }
+            if env("VIRT_TEST_TLS_PORT").len() > 0u64 {
+                cfg.port = port_of("VIRT_TEST_TLS_PORT")
+                cfg.security = secured(env("VIRT_TEST_CA_PEM"), "")
+                try { stopped(cfg)? } catch { e => { let _e = dbg(e)
+                        assert false } }
+            }
+        }
+    }
+}
