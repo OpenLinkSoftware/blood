@@ -392,6 +392,11 @@ priv fn made_of_others() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.s
         let _ = c.query("CREATE TYPE DB.DBA.blood_ref AS (x INTEGER DEFAULT 5) SELF AS REF", [])?
         assert dbg(first(c.query("SELECT new DB.DBA.blood_ref()", [])?)) == Value.Reference
 
+        // The server's own tables hold values of every kind.
+        for t in ["SYS_USERS", "SYS_KEYS", "SYS_COLS", "SYS_PROCEDURES"] {
+            assert c.query_limited("SELECT * FROM DB.DBA.".concat(t), [], 500u64)?.rows.len() > 0u64
+        }
+
         // XML large enough to be sent in pieces.
         procedure(mut c, "DB.DBA.blood_xml", "declare s any; declare i integer; s := string_output(); http('<a>', s); for (i := 0; i < 400; i := i + 1) http(repeat('z', 10000), s); http('</a>', s); return xtree_doc(s);")?
         let size: u64 = size_of(first(c.query("SELECT DB.DBA.blood_xml()", [])?))
