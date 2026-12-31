@@ -2,7 +2,8 @@
 /// over TLS as well when VIRT_TEST_TLS_PORT and VIRT_TEST_CA_PEM are.
 namespace virtuoso
 
-const HEAVY: str = "SELECT count(*) FROM DB.DBA.SYS_COLS a, DB.DBA.SYS_COLS b, DB.DBA.SYS_COLS c WHERE a.COL_ID + b.COL_ID + c.COL_ID < 0"
+/// Takes half a minute or more when nobody stops it.
+const HEAVY: str = "SELECT count(*) FROM DB.DBA.SYS_COLS a, DB.DBA.SYS_COLS b, DB.DBA.SYS_COLS c WHERE a.COL_ID < b.COL_ID AND b.COL_ID < c.COL_ID"
 
 priv fn stopped(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks, std.test.Asserts } fails { Error } {
     let flag = std.sync.Shared.new_atomic<u64>(0u64)
